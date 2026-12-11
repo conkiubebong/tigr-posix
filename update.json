@@ -4,9 +4,7 @@
   "latest": "",
   "versions": {},
   "imports": [
-    "posix",
-    "posix_proc",
-    "posix_const"
+    "posix"
   ],
   "verified_targets": []
 }
