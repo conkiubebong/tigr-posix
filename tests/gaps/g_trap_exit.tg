@@ -1,0 +1,4 @@
+def main() -> None:
+    x: list[int] = []
+    print(x[3])
+main()

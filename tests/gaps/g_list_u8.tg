@@ -1,0 +1,9 @@
+@extern("C", dll="libc.so.6")
+def strlen(s: list[u8]) -> int:
+    pass
+
+def main() -> None:
+    z: list[u8] = "hello".encode_utf8z()
+    print(strlen(z))
+
+main()

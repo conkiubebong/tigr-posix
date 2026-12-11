@@ -1,0 +1,8 @@
+import mem
+
+def main() -> None:
+    z: list[int] = [5, 6, 7]
+    p: int = mem.address_of(z)
+    print(mem.read_u64(p))
+
+main()

@@ -1,0 +1,53 @@
+# Raw libc posix_spawn from Tigr on a file that has no #! line. A C program calling posix_spawn gets
+# ENOEXEC (8); this one starts the file through /bin/sh ("hi" is printed). The FFI binds the
+# unversioned symbol to GLIBC_2.2.5, the compatibility version.
+import mem
+
+@extern("C", dll="libc.so.6", name="calloc")
+def calloc(n: int, size: int) -> int:
+    pass
+
+@extern("C", dll="libc.so.6", name="open")
+def c_open(path: int, flags: i32, mode: u32) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="write")
+def c_write(fd: i32, buf: int, n: int) -> int:
+    pass
+
+@extern("C", dll="libc.so.6", name="close")
+def c_close(fd: i32) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="posix_spawn")
+def c_spawn(pid: int, path: int, fa: int, attr: int, argv: int, envp: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="waitpid")
+def c_waitpid(pid: i32, st: int, flags: i32) -> i32:
+    pass
+
+def cstr(s: str) -> int:
+    z: list[u8] = s.encode_utf8z()
+    p: int = calloc(1, len(z))
+    i: int = 0
+    while i < len(z):
+        mem.write_u8(p + i, int(z[i]))
+        i += 1
+    return p
+
+def main() -> None:
+    path: int = cstr("/tmp/dmv_gap_noshebang")
+    fd: int = int(c_open(path, i32(65 | 512), u32(493)))
+    body: int = cstr("echo hi\n")
+    c_write(i32(fd), body, 8)
+    c_close(i32(fd))
+    argv: int = calloc(2, 8)
+    mem.write_u64(argv, cstr("x"))
+    pidp: int = calloc(1, 8)
+    rc: int = int(c_spawn(pidp, path, 0, 0, argv, 0))
+    print("posix_spawn returned", rc, "(C gets 8 = ENOEXEC)")
+    if rc == 0:
+        c_waitpid(i32(mem.read_i32(pidp)), 0, i32(0))
+
+main()

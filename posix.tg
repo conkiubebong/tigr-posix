@@ -1,0 +1,1495 @@
+# posix.tg - thin, safe Linux bindings through libc for Tigr programs.
+#
+#   from posix import posix_open, posix_read, posix_close, posix_error_text
+#   from posix_const import O_RDONLY
+#   fd: int = posix_open("/etc/hostname", O_RDONLY, 0)
+#   if fd < 0:
+#       print(posix_error_text(-fd))
+#
+# Linux x86-64 and glibc >= 2.29, built with `daomai build --target linux-x64` (a dynamically
+# linked ELF that loads libc.so.6). Nothing here runs on Windows (the file imports and its
+# pure helpers can be type-checked there, but every call needs libc).
+#
+# Conventions (the same everywhere):
+#   * A call that returns a number gives the result when it is >= 0 and `-errno` when it failed,
+#     like a raw Linux system call. `posix_error_text(-r)` explains the failure.
+#   * A call that needs more than one answer returns a small class with an `err` field (0 =
+#     success): `PosixStat`, `PosixStr`, `PosixBytes`, `PosixDir`, `PosixPipe`.
+#   * EINTR is retried inside the wrapper, as Go's syscall package does for its callers.
+#   * Byte data is `list[int]` (values 0..255). Text is `str`, encoded as UTF-8 at the boundary.
+#   * Every native block (buffers, C strings, argv arrays) is allocated and freed inside the
+#     wrapper that needs it; the few functions that hand out native addresses (`posix_alloc`)
+#     say so in their name and need `posix_free`.
+#
+# Written in the subset the Linux back end of DaoMai 0.2.4 compiles: no tuples, no float, no
+# module `global` write, no virtual calls, no `bytearray(n)` or `resize`, no `list[u8]` or
+# `str` argument of an extern (everything crosses as an int address from libc `calloc`, because
+# `mem.alloc` crashes). See the README ("Compiler gaps") for the reductions.
+#
+# Origin: the names, constants and struct layouts follow Rust `libc` / `nix` (MIT or Apache-2.0)
+# and Go `golang.org/x/sys/unix` (BSD-3-Clause); the layouts were checked against the system
+# headers with a C compiler (tools/gen_const.c, tests/layout_check.c). See LICENSE-UPSTREAM.
+
+import mem
+from posix_const import *
+
+# ------------------------------------------------------------------------------ libc
+
+@extern("C", dll="libc.so.6", name="calloc")
+def _c_calloc(n: int, size: int) -> int:
+    pass
+
+@extern("C", dll="libc.so.6", name="free")
+def _c_free(p: int) -> None:
+    pass
+
+@extern("C", dll="libc.so.6", name="__errno_location")
+def _c_errno_location() -> int:
+    pass
+
+@extern("C", dll="libc.so.6", name="open")
+def _c_open(path: int, flags: i32, mode: u32) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="close")
+def _c_close(fd: i32) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="read")
+def _c_read(fd: i32, buf: int, n: int) -> int:
+    pass
+
+@extern("C", dll="libc.so.6", name="write")
+def _c_write(fd: i32, buf: int, n: int) -> int:
+    pass
+
+@extern("C", dll="libc.so.6", name="lseek")
+def _c_lseek(fd: i32, off: int, whence: i32) -> int:
+    pass
+
+@extern("C", dll="libc.so.6", name="dup")
+def _c_dup(fd: i32) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="dup3")
+def _c_dup3(old: i32, new: i32, flags: i32) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="pipe2")
+def _c_pipe2(fds: int, flags: i32) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="fcntl")
+def _c_fcntl(fd: i32, cmd: i32, arg: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="ioctl")
+def _c_ioctl(fd: i32, req: int, arg: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="poll")
+def _c_poll(fds: int, n: int, timeout: i32) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="fsync")
+def _c_fsync(fd: i32) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="fdatasync")
+def _c_fdatasync(fd: i32) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="ftruncate")
+def _c_ftruncate(fd: i32, length: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="truncate")
+def _c_truncate(path: int, length: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="flock")
+def _c_flock(fd: i32, op: i32) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="isatty")
+def _c_isatty(fd: i32) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="unlink")
+def _c_unlink(path: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="rename")
+def _c_rename(a: int, b: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="mkdir")
+def _c_mkdir(path: int, mode: u32) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="rmdir")
+def _c_rmdir(path: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="symlink")
+def _c_symlink(target: int, link: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="link")
+def _c_link(a: int, b: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="readlink")
+def _c_readlink(path: int, buf: int, n: int) -> int:
+    pass
+
+@extern("C", dll="libc.so.6", name="realpath")
+def _c_realpath(path: int, out: int) -> int:
+    pass
+
+@extern("C", dll="libc.so.6", name="chmod")
+def _c_chmod(path: int, mode: u32) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="fchmod")
+def _c_fchmod(fd: i32, mode: u32) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="chown")
+def _c_chown(path: int, uid: u32, gid: u32) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="access")
+def _c_access(path: int, mode: i32) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="getcwd")
+def _c_getcwd(buf: int, n: int) -> int:
+    pass
+
+@extern("C", dll="libc.so.6", name="chdir")
+def _c_chdir(path: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="umask")
+def _c_umask(mask: u32) -> u32:
+    pass
+
+@extern("C", dll="libc.so.6", name="statx")
+def _c_statx(dirfd: i32, path: int, flags: i32, mask: u32, buf: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="statfs")
+def _c_statfs(path: int, buf: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="opendir")
+def _c_opendir(path: int) -> int:
+    pass
+
+@extern("C", dll="libc.so.6", name="readdir")
+def _c_readdir(d: int) -> int:
+    pass
+
+@extern("C", dll="libc.so.6", name="closedir")
+def _c_closedir(d: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="getpid")
+def _c_getpid() -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="getppid")
+def _c_getppid() -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="getuid")
+def _c_getuid() -> u32:
+    pass
+
+@extern("C", dll="libc.so.6", name="geteuid")
+def _c_geteuid() -> u32:
+    pass
+
+@extern("C", dll="libc.so.6", name="getgid")
+def _c_getgid() -> u32:
+    pass
+
+@extern("C", dll="libc.so.6", name="getegid")
+def _c_getegid() -> u32:
+    pass
+
+@extern("C", dll="libc.so.6", name="gethostname")
+def _c_gethostname(buf: int, n: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="uname")
+def _c_uname(buf: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="clock_gettime")
+def _c_clock_gettime(clock: i32, ts: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="nanosleep")
+def _c_nanosleep(req: int, rem: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="getrandom")
+def _c_getrandom(buf: int, n: int, flags: u32) -> int:
+    pass
+
+@extern("C", dll="libc.so.6", name="getenv")
+def _c_getenv(name: int) -> int:
+    pass
+
+@extern("C", dll="libc.so.6", name="setenv")
+def _c_setenv(name: int, value: int, overwrite: i32) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="unsetenv")
+def _c_unsetenv(name: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="mount")
+def _c_mount(source: int, target: int, fstype: int, flags: int, data: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="umount2")
+def _c_umount2(target: int, flags: i32) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="strerror")
+def _c_strerror(e: i32) -> int:
+    pass
+
+# -------------------------------------------------------------------- native memory
+
+def posix_alloc(n: int) -> int:
+    """A zeroed native block of n bytes (libc calloc), address as an int; 0 when memory is
+    exhausted. The caller owns it and must give it back with posix_free."""
+    size: int = n
+    if size < 1:
+        size = 1
+    return _c_calloc(1, size)
+
+def posix_free(p: int) -> None:
+    if p != 0:
+        _c_free(p)
+
+def posix_put(addr: int, data: list[int], off: int, n: int) -> None:
+    """Copy data[off : off + n] (values 0..255) to native memory at addr."""
+    i: int = 0
+    while i < n:
+        mem.write_u8(addr + i, data[off + i] & 255)
+        i += 1
+
+def posix_get(addr: int, n: int) -> list[int]:
+    """Copy n bytes of native memory at addr into a list."""
+    out: list[int] = []
+    i: int = 0
+    while i < n:
+        out.append(mem.read_u8(addr + i))
+        i += 1
+    return out
+
+def posix_utf8_bytes(s: str) -> list[int]:
+    """UTF-8 bytes of a string, without the terminating NUL."""
+    z: list[u8] = s.encode_utf8z()
+    out: list[int] = []
+    i: int = 0
+    n: int = len(z) - 1
+    while i < n:
+        out.append(int(z[i]))
+        i += 1
+    return out
+
+def posix_utf8_text(b: list[int]) -> str:
+    """Bytes as text; each bad sequence becomes U+FFFD (Rust's String::from_utf8_lossy)."""
+    out: list[str] = []
+    n: int = len(b)
+    i: int = 0
+    while i < n:
+        c: int = b[i]
+        if c < 128:
+            out.append(chr(c))
+            i += 1
+            continue
+        need: int = 0
+        cp: int = 0
+        low: int = 128
+        high: int = 191
+        if c >= 194 and c <= 223:
+            need = 1
+            cp = c & 31
+        elif c >= 224 and c <= 239:
+            need = 2
+            cp = c & 15
+            if c == 224:
+                low = 160
+            if c == 237:
+                high = 159
+        elif c >= 240 and c <= 244:
+            need = 3
+            cp = c & 7
+            if c == 240:
+                low = 144
+            if c == 244:
+                high = 143
+        else:
+            out.append(chr(65533))
+            i += 1
+            continue
+        used: int = 1
+        ok: bool = True
+        while used <= need:
+            if i + used >= n:
+                ok = False
+                break
+            d: int = b[i + used]
+            lo: int = 128
+            hi: int = 191
+            if used == 1:
+                lo = low
+                hi = high
+            if d < lo or d > hi:
+                ok = False
+                break
+            cp = (cp << 6) | (d & 63)
+            used += 1
+        if ok:
+            out.append(chr(cp))
+            i += 1 + need
+        else:
+            out.append(chr(65533))
+            i += used
+    return "".join(out)
+
+def posix_cstr(s: str) -> int:
+    """A native NUL-terminated UTF-8 copy of s (free it with posix_free). A string that holds a
+    NUL character is cut at it, as C would read it; use posix_has_nul to refuse those first."""
+    z: list[u8] = s.encode_utf8z()
+    p: int = posix_alloc(len(z))
+    i: int = 0
+    while i < len(z):
+        mem.write_u8(p + i, int(z[i]))
+        i += 1
+    return p
+
+def posix_has_nul(s: str) -> bool:
+    for ch in s:
+        if ord(ch) == 0:
+            return True
+    return False
+
+def posix_strlen(addr: int) -> int:
+    n: int = 0
+    while mem.read_u8(addr + n) != 0:
+        n += 1
+    return n
+
+def posix_str_at(addr: int) -> str:
+    """The C string at addr as text ("" for a null address)."""
+    if addr == 0:
+        return ""
+    return posix_utf8_text(posix_get(addr, posix_strlen(addr)))
+
+def posix_str_array(items: list[str]) -> int:
+    """A native `char *[]` for execve and friends: n pointers, a NULL, then the strings, all in
+    one block (one posix_free releases everything)."""
+    total: int = (len(items) + 1) * 8
+    enc: list[list[u8]] = []
+    for s in items:
+        z: list[u8] = s.encode_utf8z()
+        enc.append(z)
+        total += len(z)
+    block: int = posix_alloc(total)
+    if block == 0:
+        return 0
+    at: int = block + (len(items) + 1) * 8
+    k: int = 0
+    while k < len(enc):
+        mem.write_u64(block + k * 8, at)
+        z2: list[u8] = enc[k]
+        j: int = 0
+        while j < len(z2):
+            mem.write_u8(at + j, int(z2[j]))
+            j += 1
+        at += len(z2)
+        k += 1
+    return block
+
+# ------------------------------------------------------------------------------ errno
+
+def posix_errno() -> int:
+    """The errno of the last failed libc call (thread-local, read right after the call)."""
+    return mem.read_i32(_c_errno_location())
+
+def posix_set_errno(e: int) -> None:
+    mem.write_i32(_c_errno_location(), e)
+
+def _neg_errno() -> int:
+    return -posix_errno()
+
+def posix_errno_name(e: int) -> str:
+    """"ENOENT" for 2; "E<number>" for a number without a name."""
+    if e > 0 and e < len(POSIX_ERRNO_NAMES) and POSIX_ERRNO_NAMES[e] != "":
+        return POSIX_ERRNO_NAMES[e]
+    if e == 0:
+        return "OK"
+    return "E" + str(e)
+
+def posix_strerror(e: int) -> str:
+    """glibc's message for errno e ("No such file or directory"); "Unknown error N" otherwise.
+    The text comes from a table generated from glibc (see tests/test_posix.tg, which checks it
+    against libc strerror)."""
+    if e >= 0 and e < len(POSIX_ERRNO_MESSAGES):
+        return POSIX_ERRNO_MESSAGES[e]
+    return "Unknown error " + str(e)
+
+def posix_error_text(e: int) -> str:
+    """Rust's io::Error text: "No such file or directory (os error 2)"."""
+    return posix_strerror(e) + " (os error " + str(e) + ")"
+
+def posix_libc_strerror(e: int) -> str:
+    """The text libc itself gives (locale of the process) - for comparisons and unusual errno."""
+    return posix_str_at(_c_strerror(i32(e)))
+
+# ------------------------------------------------------------------- descriptors
+
+def posix_open(path: str, flags: int, mode: int) -> int:
+    """open(2). The descriptor, or -errno. The flags are used as given: add O_CLOEXEC yourself
+    unless the descriptor must be inherited by children (posix_spawn_process dup2s what it is told
+    to, so close-on-exec is the safe default)."""
+    if posix_has_nul(path):
+        return -EINVAL
+    p: int = posix_cstr(path)
+    r: int = 0
+    while True:
+        r = int(_c_open(p, i32(flags), u32(mode)))
+        if r >= 0 or posix_errno() != EINTR:
+            break
+    e: int = posix_errno()
+    posix_free(p)
+    if r < 0:
+        return -e
+    return r
+
+def posix_close(fd: int) -> int:
+    """close(2): 0 or -errno. (EINTR is not retried: the descriptor is gone either way.)"""
+    if int(_c_close(i32(fd))) != 0:
+        e: int = posix_errno()
+        if e == EINTR:
+            return 0
+        return -e
+    return 0
+
+def posix_read(fd: int, out: list[int], max: int) -> int:
+    """Read at most `max` bytes (max <= 1 MiB per call) and append them to `out`. Returns the
+    byte count (0 = end of file) or -errno (-EAGAIN on a non-blocking descriptor with no data)."""
+    n: int = max
+    if n > 1048576:
+        n = 1048576
+    if n <= 0:
+        return 0
+    buf: int = posix_alloc(n)
+    if buf == 0:
+        return -ENOMEM
+    r: int = 0
+    while True:
+        r = _c_read(i32(fd), buf, n)
+        if r >= 0 or posix_errno() != EINTR:
+            break
+    e: int = posix_errno()
+    if r > 0:
+        i: int = 0
+        while i < r:
+            out.append(mem.read_u8(buf + i))
+            i += 1
+    posix_free(buf)
+    if r < 0:
+        return -e
+    return r
+
+def posix_read_keep(fd: int, out: list[int], max: int, keep: int) -> int:
+    """Like posix_read, but only the first `keep` bytes of what arrived are appended to `out`
+    (the rest is read and dropped, no copy made). Returns the bytes read, 0 at end of file, or
+    -errno. For bounded capture of a chatty source."""
+    n: int = max
+    if n > 1048576:
+        n = 1048576
+    if n <= 0:
+        return 0
+    buf: int = posix_alloc(n)
+    if buf == 0:
+        return -ENOMEM
+    r: int = 0
+    while True:
+        r = _c_read(i32(fd), buf, n)
+        if r >= 0 or posix_errno() != EINTR:
+            break
+    e: int = posix_errno()
+    if r > 0:
+        take: int = r
+        if take > keep:
+            take = keep
+        i: int = 0
+        while i < take:
+            out.append(mem.read_u8(buf + i))
+            i += 1
+    posix_free(buf)
+    if r < 0:
+        return -e
+    return r
+
+def posix_write(fd: int, data: list[int], off: int, n: int) -> int:
+    """One write(2) of data[off : off + n] (at most 1 MiB): the bytes taken (possibly fewer than
+    n) or -errno."""
+    k: int = n
+    if k > 1048576:
+        k = 1048576
+    if k <= 0:
+        return 0
+    buf: int = posix_alloc(k)
+    if buf == 0:
+        return -ENOMEM
+    posix_put(buf, data, off, k)
+    r: int = 0
+    while True:
+        r = _c_write(i32(fd), buf, k)
+        if r >= 0 or posix_errno() != EINTR:
+            break
+    e: int = posix_errno()
+    posix_free(buf)
+    if r < 0:
+        return -e
+    return r
+
+def posix_write_all(fd: int, data: list[int]) -> int:
+    """Write every byte, waiting (poll) when the descriptor is non-blocking and full. 0 or -errno."""
+    pos: int = 0
+    n: int = len(data)
+    while pos < n:
+        r: int = posix_write(fd, data, pos, n - pos)
+        if r == -EAGAIN:
+            w: int = posix_wait_fd(fd, POLLOUT, -1)
+            if w < 0:
+                return w
+            continue
+        if r < 0:
+            return r
+        pos += r
+    return 0
+
+def posix_read_all(fd: int, limit: int) -> PosixBytes:
+    """Read until end of file (or `limit` bytes, whichever first; `truncated` tells)."""
+    res: PosixBytes = PosixBytes()
+    while True:
+        want: int = limit - len(res.data)
+        if want <= 0:
+            probe: list[int] = []
+            if posix_read(fd, probe, 1) > 0:
+                res.truncated = True
+            return res
+        if want > 65536:
+            want = 65536
+        r: int = posix_read(fd, res.data, want)
+        if r == -EAGAIN:
+            w: int = posix_wait_fd(fd, POLLIN, -1)
+            if w < 0:
+                res.err = -w
+                return res
+            continue
+        if r < 0:
+            res.err = -r
+            return res
+        if r == 0:
+            return res
+
+def posix_lseek(fd: int, off: int, whence: int) -> int:
+    r: int = _c_lseek(i32(fd), off, i32(whence))
+    if r < 0:
+        return _neg_errno()
+    return r
+
+def posix_dup(fd: int) -> int:
+    r: int = int(_c_dup(i32(fd)))
+    if r < 0:
+        return _neg_errno()
+    return r
+
+def posix_dup2(old: int, new: int) -> int:
+    """dup2(2) semantics (when old == new it only checks that the descriptor is open)."""
+    if old == new:
+        if int(_c_fcntl(i32(old), i32(F_GETFD), 0)) < 0:
+            return _neg_errno()
+        return new
+    return posix_dup3(old, new, 0)
+
+def posix_dup3(old: int, new: int, flags: int) -> int:
+    r: int = 0
+    while True:
+        r = int(_c_dup3(i32(old), i32(new), i32(flags)))
+        if r >= 0 or posix_errno() != EINTR:
+            break
+    if r < 0:
+        return _neg_errno()
+    return r
+
+class PosixPipe:
+    """A pipe: read_fd and write_fd, or err (an errno) when it could not be made."""
+    read_fd: int
+    write_fd: int
+    err: int
+
+    def __init__(self) -> None:
+        self.read_fd = -1
+        self.write_fd = -1
+        self.err = 0
+
+def posix_pipe2(flags: int) -> PosixPipe:
+    """pipe2(2); pass O_CLOEXEC (and O_NONBLOCK) as needed."""
+    res: PosixPipe = PosixPipe()
+    p: int = posix_alloc(8)
+    if p == 0:
+        res.err = ENOMEM
+        return res
+    if int(_c_pipe2(p, i32(flags))) != 0:
+        res.err = posix_errno()
+    else:
+        res.read_fd = mem.read_i32(p)
+        res.write_fd = mem.read_i32(p + 4)
+    posix_free(p)
+    return res
+
+def posix_fcntl(fd: int, cmd: int, arg: int) -> int:
+    """fcntl(2) with an integer argument: the result or -errno."""
+    r: int = int(_c_fcntl(i32(fd), i32(cmd), arg))
+    if r < 0:
+        return _neg_errno()
+    return r
+
+def posix_set_nonblock(fd: int, on: bool) -> int:
+    fl: int = posix_fcntl(fd, F_GETFL, 0)
+    if fl < 0:
+        return fl
+    nf: int = fl | O_NONBLOCK
+    if not on:
+        nf = fl & ~O_NONBLOCK
+    if nf == fl:
+        return 0
+    r: int = posix_fcntl(fd, F_SETFL, nf)
+    if r < 0:
+        return r
+    return 0
+
+def posix_set_cloexec(fd: int, on: bool) -> int:
+    fl: int = posix_fcntl(fd, F_GETFD, 0)
+    if fl < 0:
+        return fl
+    nf: int = fl | FD_CLOEXEC
+    if not on:
+        nf = fl & ~FD_CLOEXEC
+    if nf == fl:
+        return 0
+    r: int = posix_fcntl(fd, F_SETFD, nf)
+    if r < 0:
+        return r
+    return 0
+
+def posix_is_open(fd: int) -> bool:
+    return int(_c_fcntl(i32(fd), i32(F_GETFD), 0)) >= 0
+
+def posix_fsync(fd: int) -> int:
+    if int(_c_fsync(i32(fd))) != 0:
+        return _neg_errno()
+    return 0
+
+def posix_fdatasync(fd: int) -> int:
+    if int(_c_fdatasync(i32(fd))) != 0:
+        return _neg_errno()
+    return 0
+
+def posix_ftruncate(fd: int, length: int) -> int:
+    if int(_c_ftruncate(i32(fd), length)) != 0:
+        return _neg_errno()
+    return 0
+
+def posix_flock(fd: int, op: int) -> int:
+    """flock(2) with LOCK_SH / LOCK_EX / LOCK_UN (| LOCK_NB): 0 or -errno (-EWOULDBLOCK)."""
+    r: int = 0
+    while True:
+        r = int(_c_flock(i32(fd), i32(op)))
+        if r == 0 or posix_errno() != EINTR:
+            break
+    if r != 0:
+        return _neg_errno()
+    return 0
+
+def posix_isatty(fd: int) -> bool:
+    return int(_c_isatty(i32(fd))) == 1
+
+def posix_ioctl(fd: int, request: int, arg: int) -> int:
+    """ioctl(2) with one argument that is an integer or the address of a native block (see
+    posix_alloc). The result (>= 0) or -errno. The kernel reads or writes the block as the
+    request defines: size it for that request."""
+    r: int = int(_c_ioctl(i32(fd), request, arg))
+    if r < 0:
+        return _neg_errno()
+    return r
+
+def posix_poll(fds: list[int], events: list[int], revents: list[int], timeout_ms: int) -> int:
+    """poll(2) over fds[i] with events[i] (POLLIN, POLLOUT...). revents[i] receives the result
+    bits (the list must already have len(fds) entries). Returns the number of ready descriptors,
+    0 on timeout, or -errno. A negative timeout waits for ever. EINTR is retried."""
+    n: int = len(fds)
+    b: int = posix_alloc(n * 8 + 8)
+    if b == 0:
+        return -ENOMEM
+    i: int = 0
+    while i < n:
+        mem.write_i32(b + 8 * i, fds[i])
+        mem.write_u16(b + 8 * i + 4, events[i])
+        i += 1
+    r: int = 0
+    while True:
+        r = int(_c_poll(b, n, i32(timeout_ms)))
+        if r >= 0 or posix_errno() != EINTR:
+            break
+    e: int = posix_errno()
+    if r >= 0:
+        i = 0
+        while i < n:
+            revents[i] = mem.read_u16(b + 8 * i + 6)
+            i += 1
+    posix_free(b)
+    if r < 0:
+        return -e
+    return r
+
+def posix_wait_fd(fd: int, events: int, timeout_ms: int) -> int:
+    """Wait for one descriptor: the result bits, 0 on timeout, or -errno."""
+    b: int = posix_alloc(8)
+    if b == 0:
+        return -ENOMEM
+    mem.write_i32(b, fd)
+    mem.write_u16(b + 4, events)
+    r: int = 0
+    while True:
+        r = int(_c_poll(b, 1, i32(timeout_ms)))
+        if r >= 0 or posix_errno() != EINTR:
+            break
+    e: int = posix_errno()
+    got: int = mem.read_u16(b + 6)
+    posix_free(b)
+    if r < 0:
+        return -e
+    if r == 0:
+        return 0
+    return got
+
+class PosixBytes:
+    """Bytes read plus an errno (0 = fine); `truncated` when a limit stopped the read."""
+    data: list[int]
+    err: int
+    truncated: bool
+
+    def __init__(self) -> None:
+        self.data = []
+        self.err = 0
+        self.truncated = False
+
+class PosixStr:
+    """A text answer plus an errno (0 = fine)."""
+    value: str
+    err: int
+
+    def __init__(self) -> None:
+        self.value = ""
+        self.err = 0
+
+# ------------------------------------------------------------------- path operations
+
+def _path_call1(path: str, which: int, arg: int) -> int:
+    """Calls the one-path libc function `which` (0 unlink, 1 rmdir, 2 chdir, 3 mkdir(arg),
+    4 chmod(arg), 5 access(arg), 6 truncate(arg)). 0 or -errno."""
+    if posix_has_nul(path):
+        return -EINVAL
+    p: int = posix_cstr(path)
+    r: int = 0
+    while True:
+        if which == 0:
+            r = int(_c_unlink(p))
+        elif which == 1:
+            r = int(_c_rmdir(p))
+        elif which == 2:
+            r = int(_c_chdir(p))
+        elif which == 3:
+            r = int(_c_mkdir(p, u32(arg)))
+        elif which == 4:
+            r = int(_c_chmod(p, u32(arg)))
+        elif which == 5:
+            r = int(_c_access(p, i32(arg)))
+        else:
+            r = int(_c_truncate(p, arg))
+        if r == 0 or posix_errno() != EINTR:
+            break
+    e: int = posix_errno()
+    posix_free(p)
+    if r != 0:
+        return -e
+    return 0
+
+def posix_unlink(path: str) -> int:
+    return _path_call1(path, 0, 0)
+
+def posix_rmdir(path: str) -> int:
+    return _path_call1(path, 1, 0)
+
+def posix_chdir(path: str) -> int:
+    return _path_call1(path, 2, 0)
+
+def posix_mkdir(path: str, mode: int) -> int:
+    return _path_call1(path, 3, mode)
+
+def posix_chmod(path: str, mode: int) -> int:
+    return _path_call1(path, 4, mode)
+
+def posix_access(path: str, mode: int) -> int:
+    """access(2) with F_OK / R_OK / W_OK / X_OK (real uid): 0 or -errno."""
+    return _path_call1(path, 5, mode)
+
+def posix_truncate(path: str, length: int) -> int:
+    return _path_call1(path, 6, length)
+
+def _path_call2(a: str, b: str, which: int) -> int:
+    if posix_has_nul(a) or posix_has_nul(b):
+        return -EINVAL
+    pa: int = posix_cstr(a)
+    pb: int = posix_cstr(b)
+    r: int = 0
+    while True:
+        if which == 0:
+            r = int(_c_rename(pa, pb))
+        elif which == 1:
+            r = int(_c_symlink(pa, pb))
+        else:
+            r = int(_c_link(pa, pb))
+        if r == 0 or posix_errno() != EINTR:
+            break
+    e: int = posix_errno()
+    posix_free(pa)
+    posix_free(pb)
+    if r != 0:
+        return -e
+    return 0
+
+def posix_rename(old: str, new: str) -> int:
+    return _path_call2(old, new, 0)
+
+def posix_symlink(target: str, linkpath: str) -> int:
+    """Make `linkpath` a symbolic link that holds `target` (symlink(2) argument order)."""
+    return _path_call2(target, linkpath, 1)
+
+def posix_link(existing: str, newpath: str) -> int:
+    return _path_call2(existing, newpath, 2)
+
+def posix_chown(path: str, uid: int, gid: int) -> int:
+    """chown(2); -1 leaves a field unchanged."""
+    if posix_has_nul(path):
+        return -EINVAL
+    p: int = posix_cstr(path)
+    r: int = int(_c_chown(p, u32(uid & 4294967295), u32(gid & 4294967295)))
+    e: int = posix_errno()
+    posix_free(p)
+    if r != 0:
+        return -e
+    return 0
+
+def posix_fchmod(fd: int, mode: int) -> int:
+    if int(_c_fchmod(i32(fd), u32(mode))) != 0:
+        return _neg_errno()
+    return 0
+
+def posix_readlink(path: str) -> PosixStr:
+    res: PosixStr = PosixStr()
+    if posix_has_nul(path):
+        res.err = EINVAL
+        return res
+    p: int = posix_cstr(path)
+    size: int = 4096
+    buf: int = posix_alloc(size + 1)
+    r: int = _c_readlink(p, buf, size)
+    if r < 0:
+        res.err = posix_errno()
+    else:
+        res.value = posix_utf8_text(posix_get(buf, r))
+    posix_free(buf)
+    posix_free(p)
+    return res
+
+def posix_realpath(path: str) -> PosixStr:
+    res: PosixStr = PosixStr()
+    if posix_has_nul(path):
+        res.err = EINVAL
+        return res
+    p: int = posix_cstr(path)
+    buf: int = posix_alloc(4097)
+    r: int = _c_realpath(p, buf)
+    if r == 0:
+        res.err = posix_errno()
+    else:
+        res.value = posix_str_at(buf)
+    posix_free(buf)
+    posix_free(p)
+    return res
+
+def posix_getcwd() -> PosixStr:
+    res: PosixStr = PosixStr()
+    buf: int = posix_alloc(4097)
+    r: int = _c_getcwd(buf, 4097)
+    if r == 0:
+        res.err = posix_errno()
+    else:
+        res.value = posix_str_at(buf)
+    posix_free(buf)
+    return res
+
+def posix_umask(mask: int) -> int:
+    """Set the file-creation mask and return the previous one (umask(2) cannot fail)."""
+    return int(_c_umask(u32(mask)))
+
+def posix_exists(path: str) -> bool:
+    """True when something is there (access F_OK; a dangling symlink counts as missing)."""
+    return posix_access(path, F_OK) == 0
+
+# ----------------------------------------------------------------------------- stat
+
+class PosixStat:
+    """What statx(2) says about a file. err is 0 when the call worked, else an errno (and the
+    other fields are 0). Times are seconds + nanoseconds since the epoch. `birth_s` is 0 when
+    the file system does not keep a creation time (`has_birth`)."""
+    err: int
+    dev: int
+    ino: int
+    mode: int
+    nlink: int
+    uid: int
+    gid: int
+    rdev: int
+    size: int
+    blksize: int
+    blocks: int
+    atime_s: int
+    atime_ns: int
+    mtime_s: int
+    mtime_ns: int
+    ctime_s: int
+    ctime_ns: int
+    birth_s: int
+    birth_ns: int
+    has_birth: bool
+
+    def __init__(self) -> None:
+        self.err = 0
+        self.dev = 0
+        self.ino = 0
+        self.mode = 0
+        self.nlink = 0
+        self.uid = 0
+        self.gid = 0
+        self.rdev = 0
+        self.size = 0
+        self.blksize = 0
+        self.blocks = 0
+        self.atime_s = 0
+        self.atime_ns = 0
+        self.mtime_s = 0
+        self.mtime_ns = 0
+        self.ctime_s = 0
+        self.ctime_ns = 0
+        self.birth_s = 0
+        self.birth_ns = 0
+        self.has_birth = False
+
+    def file_type(self) -> int:
+        """mode & S_IFMT."""
+        return self.mode & S_IFMT
+
+    def is_dir(self) -> bool:
+        return (self.mode & S_IFMT) == S_IFDIR
+
+    def is_file(self) -> bool:
+        return (self.mode & S_IFMT) == S_IFREG
+
+    def is_symlink(self) -> bool:
+        return (self.mode & S_IFMT) == S_IFLNK
+
+    def is_char_device(self) -> bool:
+        return (self.mode & S_IFMT) == S_IFCHR
+
+    def is_block_device(self) -> bool:
+        return (self.mode & S_IFMT) == S_IFBLK
+
+    def is_fifo(self) -> bool:
+        return (self.mode & S_IFMT) == S_IFIFO
+
+    def is_socket(self) -> bool:
+        return (self.mode & S_IFMT) == S_IFSOCK
+
+    def perm(self) -> int:
+        """The permission bits, including setuid, setgid and sticky (mode & 0o7777)."""
+        return self.mode & 4095
+
+def _dev_make(major: int, minor: int) -> int:
+    """glibc makedev()."""
+    return ((major & 4294963200) << 32) | ((major & 4095) << 8) | ((minor & 4294967040) << 12) | (minor & 255)
+
+def _statx_into(dirfd: int, path: str, flags: int) -> PosixStat:
+    res: PosixStat = PosixStat()
+    if posix_has_nul(path):
+        res.err = EINVAL
+        return res
+    p: int = posix_cstr(path)
+    b: int = posix_alloc(256)
+    r: int = 0
+    while True:
+        r = int(_c_statx(i32(dirfd), p, i32(flags), u32(2559), b))
+        if r == 0 or posix_errno() != EINTR:
+            break
+    if r != 0:
+        res.err = posix_errno()
+    else:
+        mask: int = mem.read_u32(b)
+        res.blksize = mem.read_u32(b + 4)
+        res.nlink = mem.read_u32(b + 16)
+        res.uid = mem.read_u32(b + 20)
+        res.gid = mem.read_u32(b + 24)
+        res.mode = mem.read_u16(b + 28)
+        res.ino = mem.read_u64(b + 32)
+        res.size = mem.read_u64(b + 40)
+        res.blocks = mem.read_u64(b + 48)
+        res.atime_s = mem.read_i64(b + 64)
+        res.atime_ns = mem.read_u32(b + 72)
+        res.birth_s = mem.read_i64(b + 80)
+        res.birth_ns = mem.read_u32(b + 88)
+        res.ctime_s = mem.read_i64(b + 96)
+        res.ctime_ns = mem.read_u32(b + 104)
+        res.mtime_s = mem.read_i64(b + 112)
+        res.mtime_ns = mem.read_u32(b + 120)
+        res.rdev = _dev_make(mem.read_u32(b + 128), mem.read_u32(b + 132))
+        res.dev = _dev_make(mem.read_u32(b + 136), mem.read_u32(b + 140))
+        res.has_birth = (mask & 2048) != 0
+    posix_free(b)
+    posix_free(p)
+    return res
+
+def posix_stat(path: str) -> PosixStat:
+    """stat(2): follows a final symbolic link."""
+    return _statx_into(AT_FDCWD, path, 0)
+
+def posix_lstat(path: str) -> PosixStat:
+    """lstat(2): describes a symbolic link itself."""
+    return _statx_into(AT_FDCWD, path, AT_SYMLINK_NOFOLLOW)
+
+def posix_fstat(fd: int) -> PosixStat:
+    """fstat(2) through statx(fd, "", AT_EMPTY_PATH)."""
+    return _statx_into(fd, "", 4096)
+
+class PosixStatfs:
+    """statfs(2): file system type (a magic number), block size, block and inode counts."""
+    err: int
+    fs_type: int
+    bsize: int
+    blocks: int
+    bfree: int
+    bavail: int
+    files: int
+    ffree: int
+
+    def __init__(self) -> None:
+        self.err = 0
+        self.fs_type = 0
+        self.bsize = 0
+        self.blocks = 0
+        self.bfree = 0
+        self.bavail = 0
+        self.files = 0
+        self.ffree = 0
+
+def posix_statfs(path: str) -> PosixStatfs:
+    res: PosixStatfs = PosixStatfs()
+    if posix_has_nul(path):
+        res.err = EINVAL
+        return res
+    p: int = posix_cstr(path)
+    b: int = posix_alloc(120)
+    if int(_c_statfs(p, b)) != 0:
+        res.err = posix_errno()
+    else:
+        res.fs_type = mem.read_i64(b)
+        res.bsize = mem.read_i64(b + 8)
+        res.blocks = mem.read_u64(b + 16)
+        res.bfree = mem.read_u64(b + 24)
+        res.bavail = mem.read_u64(b + 32)
+        res.files = mem.read_u64(b + 40)
+        res.ffree = mem.read_u64(b + 48)
+    posix_free(b)
+    posix_free(p)
+    return res
+
+# ------------------------------------------------------------------------ directories
+
+class PosixDir:
+    """The entries of a directory (without . and ..): names[i] with the kind kinds[i] (DT_REG,
+    DT_DIR, DT_LNK... or DT_UNKNOWN when the file system does not say) and inode inos[i]."""
+    err: int
+    names: list[str]
+    kinds: list[int]
+    inos: list[int]
+
+    def __init__(self) -> None:
+        self.err = 0
+        self.names = []
+        self.kinds = []
+        self.inos = []
+
+def posix_read_dir(path: str, sort_names: bool) -> PosixDir:
+    """opendir / readdir / closedir. With sort_names the entries come in byte order of the
+    names (as Go's os.ReadDir); without, in the file system's order."""
+    res: PosixDir = PosixDir()
+    if posix_has_nul(path):
+        res.err = EINVAL
+        return res
+    p: int = posix_cstr(path)
+    d: int = _c_opendir(p)
+    posix_free(p)
+    if d == 0:
+        res.err = posix_errno()
+        return res
+    while True:
+        posix_set_errno(0)
+        ent: int = _c_readdir(d)
+        if ent == 0:
+            res.err = posix_errno()
+            break
+        name: str = posix_str_at(ent + 19)
+        if name == "." or name == "..":
+            continue
+        res.names.append(name)
+        res.kinds.append(mem.read_u8(ent + 18))
+        res.inos.append(mem.read_u64(ent))
+    _c_closedir(d)
+    if sort_names and res.err == 0:
+        _sort_dir(res)
+    return res
+
+def _name_less(a: str, b: str) -> bool:
+    """Byte-wise order of two names (UTF-8 order equals code point order)."""
+    return a < b
+
+def _sort_dir(d: PosixDir) -> None:
+    n: int = len(d.names)
+    i: int = 1
+    while i < n:
+        nm: str = d.names[i]
+        kd: int = d.kinds[i]
+        io: int = d.inos[i]
+        j: int = i - 1
+        while j >= 0 and _name_less(nm, d.names[j]):
+            d.names[j + 1] = d.names[j]
+            d.kinds[j + 1] = d.kinds[j]
+            d.inos[j + 1] = d.inos[j]
+            j -= 1
+        d.names[j + 1] = nm
+        d.kinds[j + 1] = kd
+        d.inos[j + 1] = io
+        i += 1
+
+# ---------------------------------------------------------------------------- ids, host
+
+def posix_getpid() -> int:
+    return int(_c_getpid())
+
+def posix_getppid() -> int:
+    return int(_c_getppid())
+
+def posix_getuid() -> int:
+    return int(_c_getuid())
+
+def posix_geteuid() -> int:
+    return int(_c_geteuid())
+
+def posix_getgid() -> int:
+    return int(_c_getgid())
+
+def posix_getegid() -> int:
+    return int(_c_getegid())
+
+def posix_gethostname() -> PosixStr:
+    res: PosixStr = PosixStr()
+    buf: int = posix_alloc(257)
+    if int(_c_gethostname(buf, 256)) != 0:
+        res.err = posix_errno()
+    else:
+        res.value = posix_str_at(buf)
+    posix_free(buf)
+    return res
+
+class PosixUname:
+    err: int
+    sysname: str
+    nodename: str
+    release: str
+    version: str
+    machine: str
+
+    def __init__(self) -> None:
+        self.err = 0
+        self.sysname = ""
+        self.nodename = ""
+        self.release = ""
+        self.version = ""
+        self.machine = ""
+
+def posix_uname() -> PosixUname:
+    res: PosixUname = PosixUname()
+    b: int = posix_alloc(390)
+    if int(_c_uname(b)) != 0:
+        res.err = posix_errno()
+    else:
+        res.sysname = posix_str_at(b)
+        res.nodename = posix_str_at(b + 65)
+        res.release = posix_str_at(b + 130)
+        res.version = posix_str_at(b + 195)
+        res.machine = posix_str_at(b + 260)
+    posix_free(b)
+    return res
+
+def posix_clock_ns(clock: int) -> int:
+    """clock_gettime in nanoseconds (CLOCK_MONOTONIC, CLOCK_REALTIME, CLOCK_BOOTTIME); -errno."""
+    b: int = posix_alloc(16)
+    r: int = int(_c_clock_gettime(i32(clock), b))
+    e: int = posix_errno()
+    ns: int = mem.read_i64(b) * 1000000000 + mem.read_i64(b + 8)
+    posix_free(b)
+    if r != 0:
+        return -e
+    return ns
+
+def posix_now_ms() -> int:
+    """Monotonic milliseconds (CLOCK_MONOTONIC): only differences mean something."""
+    return posix_clock_ns(CLOCK_MONOTONIC) // 1000000
+
+def posix_sleep_ms(ms: int) -> int:
+    """nanosleep for ms milliseconds, continuing after a signal; 0 or -errno."""
+    return posix_sleep_ns(ms * 1000000)
+
+def posix_sleep_ns(ns: int) -> int:
+    """nanosleep for ns nanoseconds, continuing after a signal; 0 or -errno."""
+    if ns <= 0:
+        return 0
+    b: int = posix_alloc(32)
+    mem.write_i64(b, ns // 1000000000)
+    mem.write_i64(b + 8, ns % 1000000000)
+    r: int = 0
+    while True:
+        r = int(_c_nanosleep(b, b + 16))
+        if r == 0:
+            break
+        if posix_errno() != EINTR:
+            break
+        mem.write_i64(b, mem.read_i64(b + 16))
+        mem.write_i64(b + 8, mem.read_i64(b + 24))
+    e: int = posix_errno()
+    posix_free(b)
+    if r != 0:
+        return -e
+    return 0
+
+def posix_getrandom(n: int) -> PosixBytes:
+    """n bytes from the kernel's random source (getrandom(2), blocks until it is seeded)."""
+    res: PosixBytes = PosixBytes()
+    b: int = posix_alloc(n)
+    if b == 0:
+        res.err = ENOMEM
+        return res
+    got: int = 0
+    while got < n:
+        r: int = _c_getrandom(b + got, n - got, u32(0))
+        if r < 0:
+            if posix_errno() == EINTR:
+                continue
+            res.err = posix_errno()
+            break
+        got += r
+    if res.err == 0:
+        res.data = posix_get(b, n)
+    posix_free(b)
+    return res
+
+# ---------------------------------------------------------------------- environment
+
+def posix_getenv(name: str) -> PosixStr:
+    """The value of an environment variable; err is ENOENT when it is not set (an empty value
+    is a value)."""
+    res: PosixStr = PosixStr()
+    if name == "" or posix_has_nul(name) or "=" in name:
+        res.err = EINVAL
+        return res
+    p: int = posix_cstr(name)
+    v: int = _c_getenv(p)
+    posix_free(p)
+    if v == 0:
+        res.err = ENOENT
+    else:
+        res.value = posix_str_at(v)
+    return res
+
+def posix_setenv(name: str, value: str) -> int:
+    """setenv(3) with overwrite. 0 or -errno. Not thread safe (Tigr programs have one thread)."""
+    if name == "" or posix_has_nul(name) or posix_has_nul(value) or "=" in name:
+        return -EINVAL
+    pn: int = posix_cstr(name)
+    pv: int = posix_cstr(value)
+    r: int = int(_c_setenv(pn, pv, i32(1)))
+    e: int = posix_errno()
+    posix_free(pn)
+    posix_free(pv)
+    if r != 0:
+        return -e
+    return 0
+
+def posix_unsetenv(name: str) -> int:
+    if name == "" or posix_has_nul(name) or "=" in name:
+        return -EINVAL
+    p: int = posix_cstr(name)
+    r: int = int(_c_unsetenv(p))
+    e: int = posix_errno()
+    posix_free(p)
+    if r != 0:
+        return -e
+    return 0
+
+@extern("C", dll="libdl.so.2", name="dlsym")
+def _c_dlsym(handle: int, name: int) -> int:
+    pass
+
+def posix_environ_address() -> int:
+    """The address of libc's `environ` variable (a `char **`), found with dlsym; 0 if not found."""
+    n: int = posix_cstr("environ")
+    a: int = _c_dlsym(0, n)
+    posix_free(n)
+    return a
+
+def posix_environ_block() -> int:
+    """The current value of `environ`: the address of the NULL-terminated array of "NAME=value"
+    C strings of the process (it moves when setenv grows it, so read it right before use)."""
+    a: int = posix_environ_address()
+    if a == 0:
+        return 0
+    return mem.read_u64(a)
+
+def posix_environ() -> list[str]:
+    """The process environment as "NAME=value" entries, in libc's order, exactly as `environ`
+    holds it now (setenv and unsetenv included)."""
+    out: list[str] = []
+    p: int = posix_environ_block()
+    if p == 0:
+        return out
+    i: int = 0
+    while mem.read_u64(p + i * 8) != 0:
+        out.append(posix_str_at(mem.read_u64(p + i * 8)))
+        i += 1
+    return out
+# ------------------------------------------------------------------------------ ioctl
+
+class PosixWinsize:
+    """The terminal window size (TIOCGWINSZ): rows, cols and pixel size (often 0)."""
+    err: int
+    rows: int
+    cols: int
+    xpixel: int
+    ypixel: int
+
+    def __init__(self) -> None:
+        self.err = 0
+        self.rows = 0
+        self.cols = 0
+        self.xpixel = 0
+        self.ypixel = 0
+
+def posix_get_winsize(fd: int) -> PosixWinsize:
+    res: PosixWinsize = PosixWinsize()
+    b: int = posix_alloc(8)
+    r: int = posix_ioctl(fd, TIOCGWINSZ, b)
+    if r < 0:
+        res.err = -r
+    else:
+        res.rows = mem.read_u16(b)
+        res.cols = mem.read_u16(b + 2)
+        res.xpixel = mem.read_u16(b + 4)
+        res.ypixel = mem.read_u16(b + 6)
+    posix_free(b)
+    return res
+
+def posix_set_winsize(fd: int, rows: int, cols: int, xpixel: int, ypixel: int) -> int:
+    b: int = posix_alloc(8)
+    mem.write_u16(b, rows)
+    mem.write_u16(b + 2, cols)
+    mem.write_u16(b + 4, xpixel)
+    mem.write_u16(b + 6, ypixel)
+    r: int = posix_ioctl(fd, TIOCSWINSZ, b)
+    posix_free(b)
+    if r < 0:
+        return r
+    return 0
+
+def posix_bytes_available(fd: int) -> int:
+    """FIONREAD: bytes waiting to be read (pipes, sockets, ttys) or -errno."""
+    b: int = posix_alloc(8)
+    r: int = posix_ioctl(fd, FIONREAD, b)
+    n: int = mem.read_i32(b)
+    posix_free(b)
+    if r < 0:
+        return r
+    return n
+
+# ------------------------------------------------------------------------------ mount
+
+def posix_mount(source: str, target: str, fstype: str, flags: int, data: str) -> int:
+    """mount(2) (needs privilege: -EPERM otherwise). "" for source / fstype / data passes NULL,
+    as `mount --bind` and `mount -o remount` do."""
+    if posix_has_nul(source) or posix_has_nul(target) or posix_has_nul(fstype) or posix_has_nul(data):
+        return -EINVAL
+    ps: int = 0
+    if source != "":
+        ps = posix_cstr(source)
+    pt: int = posix_cstr(target)
+    pf: int = 0
+    if fstype != "":
+        pf = posix_cstr(fstype)
+    pd: int = 0
+    if data != "":
+        pd = posix_cstr(data)
+    r: int = int(_c_mount(ps, pt, pf, flags, pd))
+    e: int = posix_errno()
+    posix_free(ps)
+    posix_free(pt)
+    posix_free(pf)
+    posix_free(pd)
+    if r != 0:
+        return -e
+    return 0
+
+def posix_umount(target: str, flags: int) -> int:
+    """umount2(2) with MNT_FORCE / MNT_DETACH / MNT_EXPIRE / UMOUNT_NOFOLLOW."""
+    if posix_has_nul(target):
+        return -EINVAL
+    pt: int = posix_cstr(target)
+    r: int = int(_c_umount2(pt, i32(flags)))
+    e: int = posix_errno()
+    posix_free(pt)
+    if r != 0:
+        return -e
+    return 0

@@ -1,0 +1,17 @@
+import mem
+
+@extern("C", dll="libc.so.6")
+def calloc(n: int, size: int) -> int:
+    pass
+
+def main() -> None:
+    a: int = calloc(1, 32)
+    b: int = calloc(1, 32)
+    mem.write_u8(a, 9)
+    mem.write_u8(a + 1, 8)
+    mem.copy(b, a, 2)
+    print(mem.read_u8(b), mem.read_u8(b + 1))
+    mem.fill(b, 7, 4)
+    print(mem.read_u8(b + 3))
+
+main()

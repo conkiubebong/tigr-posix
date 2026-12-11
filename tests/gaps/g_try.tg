@@ -1,0 +1,7 @@
+def main() -> None:
+    try:
+        x: list[int] = []
+        print(x[3])
+    except Exception:
+        print("caught")
+main()

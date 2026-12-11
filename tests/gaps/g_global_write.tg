@@ -1,0 +1,12 @@
+counter: int = 0
+
+def bump() -> None:
+    global counter
+    counter += 1
+
+def main() -> None:
+    bump()
+    bump()
+    print(counter)
+
+main()

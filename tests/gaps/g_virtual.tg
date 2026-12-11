@@ -1,0 +1,16 @@
+class Base:
+    def name(self) -> str:
+        return "base"
+
+class Derived(Base):
+    def name(self) -> str:
+        return "derived"
+
+def show(b: Base) -> None:
+    print(b.name())
+
+def main() -> None:
+    show(Derived())
+    show(Base())
+
+main()

@@ -1,0 +1,16 @@
+@extern("C", dll="libdoesnotexist.so.9", name="nothing")
+def nothing() -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="no_such_symbol_xyz")
+def no_such() -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="getpid")
+def getpid() -> i32:
+    pass
+
+def main() -> None:
+    print("started", int(getpid()) > 0)
+
+main()

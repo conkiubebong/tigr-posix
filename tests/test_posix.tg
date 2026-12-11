@@ -1,0 +1,908 @@
+# tests/test_posix.tg - tigr-posix against the real kernel and libc, and against the answers of
+# coreutils (stat, ls, id, uname, hostname, printenv, touch) for the same facts.
+# Linux x86-64 only:
+#   daomai build tests/test_posix.tg --target=linux-x64 --path . --path tests -o test_posix
+#   ./test_posix            (prints "posix: passed=N failed=M"; tests/run_tests.ps1 does it in WSL)
+from testkit import T
+from posix import *
+from posix_proc import *
+from posix_const import *
+
+BASE: str = "/tmp/dmv-posix-test"
+
+
+def capture(argv: list[str]) -> str:
+    """Run a program with posix_spawn_process and return its standard output (stripped of one
+    trailing newline) - the oracle for most comparisons."""
+    p: PosixPipe = posix_pipe2(O_CLOEXEC)
+    sp: PosixSpawn = PosixSpawn(argv[0])
+    sp.argv = argv
+    sp.stdout_fd = p.write_fd
+    sp.cwd = BASE
+    r: PosixSpawned = posix_spawn_process(sp)
+    posix_close(p.write_fd)
+    data: PosixBytes = posix_read_all(p.read_fd, 1048576)
+    posix_close(p.read_fd)
+    if r.pid > 0:
+        posix_waitpid(r.pid, 0)
+    s: str = posix_utf8_text(data.data)
+    if s.endswith("\n"):
+        s = s[:len(s) - 1]
+    return s
+
+
+def write_file(path: str, text: str, mode: int) -> int:
+    fd: int = posix_open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode)
+    if fd < 0:
+        return fd
+    r: int = posix_write_all(fd, posix_utf8_bytes(text))
+    posix_close(fd)
+    return r
+
+
+def read_file(path: str) -> str:
+    fd: int = posix_open(path, O_RDONLY | O_CLOEXEC, 0)
+    if fd < 0:
+        return "<" + posix_errno_name(-fd) + ">"
+    d: PosixBytes = posix_read_all(fd, 16777216)
+    posix_close(fd)
+    return posix_utf8_text(d.data)
+
+
+def spawn_sh(script: str) -> PosixSpawned:
+    sp: PosixSpawn = PosixSpawn("/bin/sh")
+    sp.argv = ["sh", "-c", script]
+    return posix_spawn_process(sp)
+
+
+def test_errno(t: T) -> None:
+    same: int = 0
+    i: int = 1
+    while i <= 133:
+        libc: str = posix_libc_strerror(i)
+        if libc == posix_strerror(i):
+            same += 1
+        else:
+            print("  errno " + str(i) + ": libc says [" + libc + "], table says [" + posix_strerror(i) + "]")
+        i += 1
+    t.eq_int("strerror table equals libc for 1..133", same, 133)
+    t.eq_str("name 2", posix_errno_name(2), "ENOENT")
+    t.eq_str("name 11", posix_errno_name(11), "EAGAIN")
+    t.eq_str("name 133 = ERFKILL has no entry", posix_errno_name(500), "E500")
+    t.eq_str("text", posix_error_text(2), "No such file or directory (os error 2)")
+    t.eq_str("unknown", posix_strerror(1000), "Unknown error 1000")
+    t.eq_int("EWOULDBLOCK is EAGAIN", EWOULDBLOCK, EAGAIN)
+    t.eq_int("ENOENT", ENOENT, 2)
+    t.eq_int("EACCES", EACCES, 13)
+    t.eq_int("ETIMEDOUT", ETIMEDOUT, 110)
+    t.eq_int("errno after a failed call", -posix_open("/dmv/none", O_RDONLY, 0), ENOENT)
+
+
+def test_files(t: T) -> None:
+    p: str = BASE + "/f1"
+    t.eq_int("create", write_file(p, "hello world\n", 420), 0)
+    fd: int = posix_open(p, O_RDWR | O_CLOEXEC, 0)
+    t.ok("open", fd >= 0)
+    buf: list[int] = []
+    t.eq_int("read 5", posix_read(fd, buf, 5), 5)
+    t.eq_str("content", posix_utf8_text(buf), "hello")
+    t.eq_int("lseek cur", posix_lseek(fd, 1, SEEK_CUR), 6)
+    buf = []
+    t.eq_int("read rest", posix_read(fd, buf, 100), 6)
+    t.eq_str("rest", posix_utf8_text(buf), "world\n")
+    buf = []
+    t.eq_int("eof", posix_read(fd, buf, 10), 0)
+    t.eq_int("lseek set", posix_lseek(fd, 0, SEEK_SET), 0)
+    t.eq_int("lseek end", posix_lseek(fd, 0, SEEK_END), 12)
+    t.eq_int("write at end", posix_write(fd, posix_utf8_bytes("more"), 0, 4), 4)
+    t.eq_int("ftruncate", posix_ftruncate(fd, 5), 0)
+    t.eq_int("fsync", posix_fsync(fd), 0)
+    t.eq_int("fdatasync", posix_fdatasync(fd), 0)
+    t.eq_int("fstat size", posix_fstat(fd).size, 5)
+    t.eq_int("close", posix_close(fd), 0)
+    t.eq_int("close again is EBADF", posix_close(fd), -EBADF)
+    t.eq_int("read closed", posix_read(fd, buf, 1), -EBADF)
+    t.eq_int("write closed", posix_write(fd, [1], 0, 1), -EBADF)
+    t.eq_str("file after truncate", read_file(p), "hello")
+    ro: int = posix_open(p, O_RDONLY | O_CLOEXEC, 0)
+    t.eq_int("write on read-only fd", posix_write(ro, [65], 0, 1), -EBADF)
+    posix_close(ro)
+    t.eq_int("O_EXCL on existing", posix_open(p, O_WRONLY | O_CREAT | O_EXCL, 420), -EEXIST)
+    t.eq_int("directory for writing", posix_open(BASE, O_WRONLY, 0), -EISDIR)
+    t.eq_int("O_DIRECTORY on a file", posix_open(p, O_RDONLY | O_DIRECTORY, 0), -ENOTDIR)
+    t.eq_int("component is a file", posix_open(p + "/x", O_RDONLY, 0), -ENOTDIR)
+    long_name: list[str] = []
+    k: int = 0
+    while k < 300:
+        long_name.append("a")
+        k += 1
+    t.eq_int("name too long", posix_open(BASE + "/" + "".join(long_name), O_RDONLY, 0), -ENAMETOOLONG)
+    t.eq_int("NUL in path", posix_open("/tmp/a\u0000b", O_RDONLY, 0), -EINVAL)
+    # append
+    write_file(p, "A", 420)
+    fa: int = posix_open(p, O_WRONLY | O_APPEND | O_CLOEXEC, 0)
+    posix_write(fa, [66], 0, 1)
+    posix_write(fa, [67], 0, 1)
+    posix_close(fa)
+    t.eq_str("append", read_file(p), "ABC")
+    # a big write and read back (more than one pipe buffer, more than the 1 MiB internal cap)
+    big: list[int] = []
+    k = 0
+    while k < 2500000:
+        big.append(k % 251)
+        k += 1
+    bp: str = BASE + "/big"
+    fb: int = posix_open(bp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 420)
+    t.eq_int("write_all 2.5 MB", posix_write_all(fb, big), 0)
+    posix_close(fb)
+    t.eq_int("big size", posix_stat(bp).size, 2500000)
+    fb = posix_open(bp, O_RDONLY | O_CLOEXEC, 0)
+    back: PosixBytes = posix_read_all(fb, 100000000)
+    posix_close(fb)
+    t.eq_int("read_all length", len(back.data), 2500000)
+    ok: bool = back.err == 0 and not back.truncated
+    k = 0
+    while k < 2500000:
+        if back.data[k] != big[k]:
+            ok = False
+            break
+        k += 1
+    t.ok("read_all content", ok)
+    fb = posix_open(bp, O_RDONLY | O_CLOEXEC, 0)
+    cut: PosixBytes = posix_read_all(fb, 1000)
+    posix_close(fb)
+    t.ok("read_all limit", len(cut.data) == 1000 and cut.truncated)
+    fb = posix_open(bp, O_RDONLY | O_CLOEXEC, 0)
+    kept: list[int] = []
+    t.eq_int("read_keep reads all", posix_read_keep(fb, kept, 4096, 10), 4096)
+    t.eq_int("read_keep keeps few", len(kept), 10)
+    posix_close(fb)
+    # sparse file bigger than 4 GiB
+    sp5: str = BASE + "/sparse"
+    fs5: int = posix_open(sp5, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 420)
+    t.eq_int("ftruncate to 5 GiB", posix_ftruncate(fs5, 5368709120), 0)
+    t.eq_int("lseek past 4 GiB", posix_lseek(fs5, 4294967300, SEEK_SET), 4294967300)
+    posix_close(fs5)
+    t.eq_int("stat 5 GiB", posix_stat(sp5).size, 5368709120)
+    t.eq_int("truncate back", posix_truncate(sp5, 10), 0)
+    t.eq_int("size 10", posix_stat(sp5).size, 10)
+    posix_unlink(sp5)
+    posix_unlink(bp)
+
+
+def test_descriptors(t: T) -> None:
+    pp: PosixPipe = posix_pipe2(O_CLOEXEC)
+    t.eq_int("pipe", pp.err, 0)
+    t.ok("two fds", pp.read_fd >= 0 and pp.write_fd >= 0 and pp.read_fd != pp.write_fd)
+    t.eq_int("cloexec flag", posix_fcntl(pp.read_fd, F_GETFD, 0) & FD_CLOEXEC, FD_CLOEXEC)
+    t.eq_int("clear cloexec", posix_set_cloexec(pp.read_fd, False), 0)
+    t.eq_int("cleared", posix_fcntl(pp.read_fd, F_GETFD, 0) & FD_CLOEXEC, 0)
+    t.eq_int("set cloexec", posix_set_cloexec(pp.read_fd, True), 0)
+    t.eq_int("nonblock on", posix_set_nonblock(pp.read_fd, True), 0)
+    t.ok("O_NONBLOCK in flags", (posix_fcntl(pp.read_fd, F_GETFL, 0) & O_NONBLOCK) != 0)
+    buf: list[int] = []
+    t.eq_int("empty non-blocking read", posix_read(pp.read_fd, buf, 10), -EAGAIN)
+    t.eq_int("available 0", posix_bytes_available(pp.read_fd), 0)
+    t.eq_int("write 5", posix_write(pp.write_fd, [1, 2, 3, 4, 5], 0, 5), 5)
+    t.eq_int("available 5 (FIONREAD)", posix_bytes_available(pp.read_fd), 5)
+    ev: list[int] = [pp.read_fd, pp.write_fd]
+    rev: list[int] = [0, 0]
+    t.eq_int("poll both ready", posix_poll(ev, [POLLIN, POLLOUT], rev, 100), 2)
+    t.ok("POLLIN", (rev[0] & POLLIN) != 0)
+    t.ok("POLLOUT", (rev[1] & POLLOUT) != 0)
+    t.eq_int("read 5", posix_read(pp.read_fd, buf, 10), 5)
+    t.eq_int("bytes", buf[4], 5)
+    t0: int = posix_now_ms()
+    t.eq_int("poll timeout", posix_wait_fd(pp.read_fd, POLLIN, 60), 0)
+    t.ok("poll waited", posix_now_ms() - t0 >= 55)
+    posix_close(pp.write_fd)
+    t.eq_int("EOF after writer closed", posix_read(pp.read_fd, buf, 10), 0)
+    t.ok("POLLHUP", (posix_wait_fd(pp.read_fd, POLLIN, 10) & POLLHUP) != 0)
+    posix_close(pp.read_fd)
+    # a full pipe, EPIPE with SIGPIPE ignored
+    p2: PosixPipe = posix_pipe2(O_CLOEXEC | O_NONBLOCK)
+    chunk: list[int] = []
+    k: int = 0
+    while k < 4096:
+        chunk.append(7)
+        k += 1
+    total: int = 0
+    while True:
+        w: int = posix_write(p2.write_fd, chunk, 0, 4096)
+        if w < 0:
+            t.eq_int("full pipe is EAGAIN", w, -EAGAIN)
+            break
+        total += w
+    t.eq_int("pipe capacity", total, 65536)
+    posix_close(p2.read_fd)
+    posix_signal_ignore(SIGPIPE)
+    t.eq_int("write to a pipe without reader", posix_write(p2.write_fd, chunk, 0, 1), -EPIPE)
+    posix_signal_default(SIGPIPE)
+    posix_close(p2.write_fd)
+    # dup family
+    d1: int = posix_dup(1)
+    t.ok("dup", d1 > 2)
+    t.eq_int("dup2 to a free number", posix_dup2(d1, d1 + 20), d1 + 20)
+    t.eq_int("dup2 same fd", posix_dup2(d1, d1), d1)
+    t.eq_int("dup2 bad fd", posix_dup2(999, 998), -EBADF)
+    t.eq_int("dup3 same fd is EINVAL", posix_dup3(d1, d1, O_CLOEXEC), -EINVAL)
+    t.eq_int("dup3 cloexec", posix_dup3(d1, d1 + 21, O_CLOEXEC), d1 + 21)
+    t.eq_int("dup3 flag set", posix_fcntl(d1 + 21, F_GETFD, 0) & FD_CLOEXEC, FD_CLOEXEC)
+    t.eq_int("dup2 result has no cloexec", posix_fcntl(d1 + 20, F_GETFD, 0) & FD_CLOEXEC, 0)
+    t.ok("is_open", posix_is_open(d1))
+    posix_close(d1)
+    posix_close(d1 + 20)
+    posix_close(d1 + 21)
+    t.ok("closed is not open", not posix_is_open(d1))
+    hi: int = posix_fcntl(1, F_DUPFD, 100)
+    t.ok("fcntl F_DUPFD above 100", hi >= 100)
+    posix_close(hi)
+    # locks
+    lp: str = BASE + "/lock"
+    write_file(lp, "x", 420)
+    a: int = posix_open(lp, O_RDONLY | O_CLOEXEC, 0)
+    b: int = posix_open(lp, O_RDONLY | O_CLOEXEC, 0)
+    t.eq_int("flock EX", posix_flock(a, LOCK_EX), 0)
+    t.eq_int("second EX would block", posix_flock(b, LOCK_EX | LOCK_NB), -EWOULDBLOCK)
+    t.eq_int("unlock", posix_flock(a, LOCK_UN), 0)
+    t.eq_int("now it works", posix_flock(b, LOCK_EX | LOCK_NB), 0)
+    t.eq_int("shared while exclusive", posix_flock(a, LOCK_SH | LOCK_NB), -EWOULDBLOCK)
+    posix_close(a)
+    posix_close(b)
+    t.ok("isatty on a pipe is false", not posix_isatty(posix_pipe2(O_CLOEXEC).read_fd))
+
+
+def test_paths(t: T) -> None:
+    d: str = BASE + "/d1"
+    t.eq_int("mkdir", posix_mkdir(d, 493), 0)
+    t.eq_int("mkdir exists", posix_mkdir(d, 493), -EEXIST)
+    t.eq_int("mkdir missing parent", posix_mkdir(BASE + "/no/such", 493), -ENOENT)
+    write_file(d + "/a", "1", 420)
+    t.eq_int("rmdir not empty", posix_rmdir(d), -ENOTEMPTY)
+    t.eq_int("rmdir file", posix_rmdir(d + "/a"), -ENOTDIR)
+    t.eq_int("unlink dir", posix_unlink(d), -EISDIR)
+    t.eq_int("rename", posix_rename(d + "/a", d + "/b"), 0)
+    t.eq_int("old name gone", posix_stat(d + "/a").err, ENOENT)
+    t.eq_int("hard link", posix_link(d + "/b", d + "/c"), 0)
+    t.eq_int("nlink 2", posix_stat(d + "/b").nlink, 2)
+    t.eq_int("same inode", posix_stat(d + "/b").ino - posix_stat(d + "/c").ino, 0)
+    t.eq_int("symlink", posix_symlink("b", d + "/s"), 0)
+    rl: PosixStr = posix_readlink(d + "/s")
+    t.ok("readlink", rl.err == 0 and rl.value == "b")
+    t.eq_int("readlink of a file", posix_readlink(d + "/b").err, EINVAL)
+    t.eq_int("readlink missing", posix_readlink(d + "/zz").err, ENOENT)
+    rp: PosixStr = posix_realpath(d + "/s")
+    t.ok("realpath", rp.err == 0 and rp.value == d + "/b")
+    t.eq_int("realpath missing", posix_realpath(d + "/zz").err, ENOENT)
+    t.eq_int("dangling symlink", posix_symlink("nowhere", d + "/dangling"), 0)
+    t.eq_int("stat follows: ENOENT", posix_stat(d + "/dangling").err, ENOENT)
+    t.ok("lstat does not", posix_lstat(d + "/dangling").is_symlink())
+    t.eq_int("symlink loop", posix_symlink("loop2", d + "/loop1"), 0)
+    posix_symlink("loop1", d + "/loop2")
+    t.eq_int("ELOOP", posix_stat(d + "/loop1").err, ELOOP)
+    t.eq_int("chmod", posix_chmod(d + "/b", 384), 0)
+    t.eq_int("perm 0600", posix_stat(d + "/b").perm(), 384)
+    t.eq_int("chmod special", posix_chmod(d + "/b", 2541), 0)
+    t.eq_int("perm with sticky+setgid", posix_stat(d + "/b").perm(), 2541)
+    posix_chmod(d + "/b", 420)
+    t.eq_int("access R_OK", posix_access(d + "/b", R_OK), 0)
+    t.eq_int("access X_OK on a data file", posix_access(d + "/b", X_OK), -EACCES)
+    t.eq_int("access missing", posix_access(d + "/zz", F_OK), -ENOENT)
+    t.ok("exists", posix_exists(d + "/b") and not posix_exists(d + "/zz"))
+    t.eq_int("chown to self", posix_chown(d + "/b", -1, -1), 0)
+    t.ok("chown to root is refused for a user", posix_chown(d + "/b", 0, -1) == -EPERM or posix_geteuid() == 0)
+    # umask
+    old: int = posix_umask(63)
+    write_file(d + "/um", "", 511)
+    t.eq_int("umask 077 applied", posix_stat(d + "/um").perm(), 448)
+    t.eq_int("umask returns previous", posix_umask(old), 63)
+    # cwd
+    cw: PosixStr = posix_getcwd()
+    t.eq_int("getcwd", cw.err, 0)
+    t.eq_int("chdir", posix_chdir(d), 0)
+    t.eq_str("getcwd after chdir", posix_getcwd().value, d)
+    rfd: int = posix_open("b", O_RDONLY | O_CLOEXEC, 0)
+    t.ok("relative open after chdir", rfd >= 0)
+    posix_close(rfd)
+    t.eq_int("chdir to a file", posix_chdir(d + "/b"), -ENOTDIR)
+    t.eq_int("chdir back", posix_chdir(cw.value), 0)
+    t.eq_int("chdir missing", posix_chdir("/dmv/none"), -ENOENT)
+
+
+def test_stat(t: T) -> None:
+    f: str = BASE + "/st"
+    write_file(f, "0123456789", 420)
+    capture(["/usr/bin/touch", "-d", "2023-11-14 22:13:20.123456789 UTC", f])
+    st: PosixStat = posix_stat(f)
+    t.eq_int("err", st.err, 0)
+    want: str = capture(["/usr/bin/stat", "-c", "%s %f %h %u %g %i %b %B %o %Y %y %d", f])
+    got: str = str(st.size) + " " + _hex(st.mode) + " " + str(st.nlink) + " " + str(st.uid) + " " + str(st.gid) + " " + str(st.ino) + " " + str(st.blocks) + " 512 " + str(st.blksize)
+    t.ok("stat fields equal coreutils", want.startswith(got))
+    t.eq_int("mtime seconds", st.mtime_s, 1700000000)
+    t.eq_int("mtime nanoseconds", st.mtime_ns, 123456789)
+    t.eq_str("coreutils mtime epoch", capture(["/usr/bin/stat", "-c", "%.9Y", f]), "1700000000.123456789")
+    t.eq_int("dev equals coreutils %d", st.dev, int(capture(["/usr/bin/stat", "-c", "%d", f])))
+    t.ok("is_file", st.is_file() and not st.is_dir() and not st.is_symlink())
+    t.ok("ctime is recent", st.ctime_s > 1700000000)
+    ds: PosixStat = posix_stat(BASE)
+    t.ok("dir", ds.is_dir() and ds.file_type() == S_IFDIR)
+    nul: PosixStat = posix_stat("/dev/null")
+    t.ok("char device", nul.is_char_device())
+    t.eq_str("rdev major:minor 1:3", capture(["/usr/bin/stat", "-c", "%t:%T", "/dev/null"]), "1:3")
+    t.eq_int("rdev value", nul.rdev, 259)
+    capture(["/usr/bin/mkfifo", BASE + "/fifo"])
+    t.ok("fifo", posix_lstat(BASE + "/fifo").is_fifo())
+    posix_symlink("st", BASE + "/lnk")
+    t.ok("lstat of a link", posix_lstat(BASE + "/lnk").is_symlink())
+    t.eq_int("link size is the target length", posix_lstat(BASE + "/lnk").size, 2)
+    t.ok("stat of a link is the target", posix_stat(BASE + "/lnk").is_file() and posix_stat(BASE + "/lnk").size == 10)
+    fd: int = posix_open(f, O_RDONLY | O_CLOEXEC, 0)
+    fs: PosixStat = posix_fstat(fd)
+    t.ok("fstat equals stat", fs.ino == st.ino and fs.size == 10 and fs.mode == st.mode)
+    posix_close(fd)
+    t.eq_int("fstat of a closed fd", posix_fstat(fd).err, EBADF)
+    t.eq_int("stat ENOENT", posix_stat("/dmv/none").err, ENOENT)
+    t.eq_int("stat ENOTDIR", posix_stat(f + "/x").err, ENOTDIR)
+    t.ok("birth time when the file system has it", not st.has_birth or st.birth_s > 1600000000)
+    sf: PosixStatfs = posix_statfs("/proc")
+    t.eq_int("statfs /proc magic", sf.fs_type, 40864)
+    t.eq_int("statfs err", sf.err, 0)
+    tf: PosixStatfs = posix_statfs(BASE)
+    t.ok("statfs sizes", tf.bsize > 0 and tf.blocks > 0 and tf.bfree <= tf.blocks and tf.bavail <= tf.bfree)
+    t.eq_int("statfs ENOENT", posix_statfs("/dmv/none").err, ENOENT)
+
+
+def _hex(v: int) -> str:
+    digits: str = "0123456789abcdef"
+    if v == 0:
+        return "0"
+    s: str = ""
+    x: int = v
+    while x > 0:
+        s = digits[x % 16] + s
+        x = x // 16
+    return s
+
+
+def test_dirs(t: T) -> None:
+    d: str = BASE + "/ls"
+    posix_mkdir(d, 493)
+    names: list[str] = ["b", "a", "B", ".hidden", "with space", "café", "中文", "z.txt", "10", "9", "_u"]
+    for n in names:
+        write_file(d + "/" + n, "", 420)
+    posix_mkdir(d + "/subdir", 493)
+    posix_symlink("a", d + "/link")
+    capture(["/usr/bin/mkfifo", d + "/fifo"])
+    r: PosixDir = posix_read_dir(d, True)
+    t.eq_int("err", r.err, 0)
+    want: str = capture(["/usr/bin/env", "LC_ALL=C", "/bin/ls", "-A", d])
+    t.eq_str("sorted names equal LC_ALL=C ls -A", "\n".join(r.names), want)
+    kinds: list[str] = []
+    i: int = 0
+    while i < len(r.names):
+        if r.names[i] == "subdir":
+            t.eq_int("subdir kind", r.kinds[i], DT_DIR)
+        if r.names[i] == "link":
+            t.eq_int("link kind", r.kinds[i], DT_LNK)
+        if r.names[i] == "fifo":
+            t.eq_int("fifo kind", r.kinds[i], DT_FIFO)
+        if r.names[i] == "a":
+            t.eq_int("file kind", r.kinds[i], DT_REG)
+            t.eq_int("inode", r.inos[i], posix_stat(d + "/a").ino)
+        i += 1
+    ru: PosixDir = posix_read_dir(d, False)
+    t.eq_int("unsorted has the same count", len(ru.names), len(r.names))
+    t.ok("no . and ..", "." not in r.names and ".." not in r.names)
+    t.eq_int("missing dir", posix_read_dir(d + "/zz", True).err, ENOENT)
+    t.eq_int("not a dir", posix_read_dir(d + "/a", True).err, ENOTDIR)
+    # many entries (more than one getdents buffer)
+    m: str = BASE + "/many"
+    posix_mkdir(m, 493)
+    k: int = 0
+    while k < 1500:
+        write_file(m + "/file-" + str(k), "", 420)
+        k += 1
+    rm: PosixDir = posix_read_dir(m, True)
+    t.eq_int("1500 entries", len(rm.names), 1500)
+    t.eq_str("coreutils count", capture(["/bin/sh", "-c", "ls -A " + m + " | wc -l"]), "1500")
+    first: str = "file-0"
+    t.eq_str("first sorted", rm.names[0], first)
+    t.eq_str("last sorted", rm.names[1499], "file-999")
+    t.eq_int("empty dir", len(posix_read_dir(BASE + "/d1/zz", False).names), 0)
+
+
+def test_host(t: T) -> None:
+    t.eq_int("getuid", posix_getuid(), int(capture(["/usr/bin/id", "-ru"])))
+    t.eq_int("geteuid", posix_geteuid(), int(capture(["/usr/bin/id", "-u"])))
+    t.eq_int("getgid", posix_getgid(), int(capture(["/usr/bin/id", "-rg"])))
+    t.eq_int("getegid", posix_getegid(), int(capture(["/usr/bin/id", "-g"])))
+    t.eq_str("getpid equals /proc/self", str(posix_getpid()), posix_realpath("/proc/self").value[6:])
+    t.eq_int("getppid is in /proc/self/stat", posix_proc_info(posix_getpid()).ppid, posix_getppid())
+    u: PosixUname = posix_uname()
+    t.eq_str("uname -a pieces", u.sysname + " " + u.nodename + " " + u.release + " " + u.version + " " + u.machine, capture(["/usr/bin/uname", "-s", "-n", "-r", "-v", "-m"]))
+    t.eq_str("hostname", posix_gethostname().value, capture(["/usr/bin/hostname"]))
+    t.eq_str("sysname", u.sysname, "Linux")
+    # environment
+    t.eq_str("getenv PATH equals printenv", posix_getenv("PATH").value, capture(["/usr/bin/printenv", "PATH"]))
+    t.eq_int("unset variable", posix_getenv("DMV_NOT_SET_XYZ").err, ENOENT)
+    t.eq_int("setenv", posix_setenv("DMV_T1", "value 1"), 0)
+    t.eq_str("getenv", posix_getenv("DMV_T1").value, "value 1")
+    t.eq_str("child sees it (environ inherited by posix_spawn)", capture(["/usr/bin/printenv", "DMV_T1"]), "value 1")
+    t.eq_int("empty value", posix_setenv("DMV_T2", ""), 0)
+    e2: PosixStr = posix_getenv("DMV_T2")
+    t.ok("empty is a value, not unset", e2.err == 0 and e2.value == "")
+    t.eq_int("utf8 value", posix_setenv("DMV_T3", "héllo 中"), 0)
+    t.eq_str("utf8 round trip", posix_getenv("DMV_T3").value, "héllo 中")
+    env: list[str] = posix_environ()
+    t.ok("environ has T1", "DMV_T1=value 1" in env)
+    t.ok("environ has T2", "DMV_T2=" in env)
+    t.ok("environ has PATH", len(posix_getenv("PATH").value) > 0 and ("PATH=" + posix_getenv("PATH").value) in env)
+    t.eq_int("unsetenv", posix_unsetenv("DMV_T1"), 0)
+    t.ok("gone from environ", "DMV_T1=value 1" not in posix_environ())
+    t.eq_int("setenv with =", posix_setenv("A=B", "x"), -EINVAL)
+    t.eq_int("setenv empty name", posix_setenv("", "x"), -EINVAL)
+    t.eq_int("getenv empty name", posix_getenv("").err, EINVAL)
+    # time
+    a: int = posix_clock_ns(CLOCK_MONOTONIC)
+    posix_sleep_ms(50)
+    b: int = posix_clock_ns(CLOCK_MONOTONIC)
+    t.ok("sleep 50 ms: " + str((b - a) // 1000000) + " ms", b - a >= 50000000 and b - a < 150000000)
+    wall: int = posix_clock_ns(CLOCK_REALTIME) // 1000000000
+    t.ok("realtime equals date", wall - int(capture(["/usr/bin/date", "+%s"])) <= 1 and wall - int(capture(["/usr/bin/date", "+%s"])) >= -1)
+    t.ok("monotonic never goes back", posix_now_ms() >= a // 1000000)
+    t.eq_int("bad clock id", posix_clock_ns(9999), -EINVAL)
+    t.eq_int("sleep 0", posix_sleep_ms(0), 0)
+    # random
+    r1: PosixBytes = posix_getrandom(32)
+    r2: PosixBytes = posix_getrandom(32)
+    t.ok("32 random bytes", r1.err == 0 and len(r1.data) == 32 and r1.data != r2.data)
+    distinct: list[int] = []
+    for x in r1.data:
+        if x not in distinct:
+            distinct.append(x)
+    t.ok("random bytes vary", len(distinct) > 8)
+    t.eq_int("100000 random bytes", len(posix_getrandom(100000).data), 100000)
+    t.eq_int("0 random bytes", len(posix_getrandom(0).data), 0)
+
+
+def test_signals(t: T) -> None:
+    me: int = posix_getpid()
+    t.eq_int("kill 0 on self", posix_kill(me, 0), 0)
+    t.eq_int("no such process", posix_kill(2000000000, 0), -ESRCH)
+    t.eq_int("bad signal", posix_kill(me, 999), -EINVAL)
+    t.eq_int("killpg 1 refused", posix_killpg(1, SIGTERM), -EINVAL)
+    if posix_geteuid() != 0:
+        t.eq_int("signalling init is EPERM", posix_kill(1, 0), -EPERM)
+    t.eq_str("name", posix_signal_name(SIGKILL), "SIGKILL")
+    t.eq_str("name 31", posix_signal_name(31), "SIGSYS")
+    t.eq_str("name rt", posix_signal_name(40), "SIG40")
+    t.eq_str("strsignal 9", posix_strsignal(9), "Killed")
+    t.eq_str("strsignal 15", posix_strsignal(15), "Terminated")
+    # mask, pending, signalfd
+    t.eq_int("block", posix_sigblock([SIGUSR1, SIGUSR2]), 0)
+    bl: list[int] = posix_sigblocked()
+    t.ok("blocked list", SIGUSR1 in bl and SIGUSR2 in bl and SIGTERM not in bl)
+    t.eq_int("raise while blocked", posix_raise(SIGUSR1), 0)
+    t.ok("pending", SIGUSR1 in posix_sigpending() and SIGUSR2 not in posix_sigpending())
+    sfd: int = posix_signalfd([SIGUSR1, SIGUSR2], SFD_NONBLOCK | SFD_CLOEXEC)
+    t.ok("signalfd", sfd >= 0)
+    t.eq_int("readable", posix_wait_fd(sfd, POLLIN, 100) & POLLIN, POLLIN)
+    si: PosixSigInfo = posix_signalfd_read(sfd)
+    t.eq_int("signo", si.signo, SIGUSR1)
+    t.eq_int("sender pid", si.pid, me)
+    t.eq_int("sender uid", si.uid, posix_getuid())
+    t.eq_int("no longer pending", len(posix_sigpending()), 0)
+    t.eq_int("nothing more", posix_signalfd_read(sfd).err, EAGAIN)
+    posix_kill(me, SIGUSR2)
+    t.eq_int("second signal", posix_signalfd_read(sfd).signo, SIGUSR2)
+    posix_close(sfd)
+    t.eq_int("unblock", posix_sigunblock([SIGUSR1, SIGUSR2]), 0)
+    t.eq_int("setmask empty", posix_sigmask(SIG_SETMASK, []), 0)
+    t.eq_int("nothing blocked", len(posix_sigblocked()), 0)
+    # dispositions
+    t.ok("SIGUSR1 not ignored", not posix_signal_is_ignored(SIGUSR1))
+    t.eq_int("ignore", posix_signal_ignore(SIGUSR1), 0)
+    t.ok("ignored", posix_signal_is_ignored(SIGUSR1))
+    posix_raise(SIGUSR1)
+    t.ok("an ignored signal does nothing (still here)", True)
+    t.eq_str("shown in /proc/self/status", capture(["/bin/sh", "-c", "grep SigIgn /proc/" + str(me) + "/status"]).replace("\t", " "), "SigIgn: 0000000000000200")
+    t.eq_int("default", posix_signal_default(SIGUSR1), 0)
+    t.ok("not ignored again", not posix_signal_is_ignored(SIGUSR1))
+    t.eq_int("SIGKILL cannot be ignored", posix_signal_ignore(SIGKILL), -EINVAL)
+    t.eq_int("handler value other than DFL/IGN", posix_signal_disposition(SIGUSR1, 12345), -EINVAL)
+
+
+def test_wait(t: T) -> None:
+    # decoding vectors: the libc W* macros on raw statuses
+    w: PosixWait = posix_decode_wait_status(768)
+    t.ok("exit 3", w.exited and w.code == 3 and not w.signaled)
+    w = posix_decode_wait_status(0)
+    t.ok("exit 0", w.exited and w.code == 0)
+    w = posix_decode_wait_status(65280)
+    t.ok("exit 255", w.exited and w.code == 255)
+    w = posix_decode_wait_status(9)
+    t.ok("signal 9", w.signaled and w.signal == 9 and not w.core)
+    w = posix_decode_wait_status(139)
+    t.ok("signal 11 + core", w.signaled and w.signal == 11 and w.core)
+    w = posix_decode_wait_status(4991)
+    t.ok("stopped by 19", w.stopped and w.signal == 19)
+    w = posix_decode_wait_status(65535)
+    t.ok("continued", w.continued)
+    t.eq_str("text exit", posix_wait_status_text(posix_decode_wait_status(768)), "exit status: 3")
+    t.eq_str("text signal", posix_wait_status_text(posix_decode_wait_status(9)), "signal: 9 (SIGKILL)")
+    t.eq_str("text core", posix_wait_status_text(posix_decode_wait_status(139)), "signal: 11 (SIGSEGV) (core dumped)")
+    t.eq_str("text stop", posix_wait_status_text(posix_decode_wait_status(4991)), "stopped (not terminated) by signal: 19 (SIGSTOP)")
+    t.eq_str("text continued", posix_wait_status_text(posix_decode_wait_status(65535)), "continued (WIFCONTINUED)")
+    # real children
+    for code in [0, 1, 7, 255]:
+        r: PosixSpawned = spawn_sh("exit " + str(code))
+        t.ok("spawned", r.pid > 0 and r.err == 0)
+        got: PosixWait = posix_waitpid(r.pid, 0)
+        t.ok("exit " + str(code), got.pid == r.pid and got.exited and got.code == code)
+    r2: PosixSpawned = spawn_sh("kill -KILL $$")
+    got2: PosixWait = posix_waitpid(r2.pid, 0)
+    t.ok("killed", got2.signaled and got2.signal == 9)
+    r3: PosixSpawned = spawn_sh("kill -ABRT $$")
+    got3: PosixWait = posix_waitpid(r3.pid, 0)
+    t.ok("abort", got3.signaled and got3.signal == 6)
+    sl: PosixSpawn = PosixSpawn("/bin/sleep")
+    sl.argv = ["sleep", "30"]
+    r4: PosixSpawned = posix_spawn_process(sl)
+    t.eq_int("WNOHANG on a running child", posix_waitpid(r4.pid, WNOHANG).pid, 0)
+    t.eq_int("WNOHANG err", posix_waitpid(r4.pid, WNOHANG).err, 0)
+    posix_kill(r4.pid, SIGSTOP)
+    st: PosixWait = posix_waitpid(r4.pid, WUNTRACED)
+    t.ok("stopped", st.stopped and st.signal == SIGSTOP)
+    posix_kill(r4.pid, SIGCONT)
+    ct: PosixWait = posix_waitpid(r4.pid, WCONTINUED)
+    t.ok("continued", ct.continued)
+    posix_kill(r4.pid, SIGKILL)
+    t.ok("reaped", posix_waitpid(r4.pid, 0).signal == 9)
+    t.eq_int("no child left", posix_waitpid(-1, WNOHANG).err, ECHILD)
+    t.eq_int("waiting for a stranger", posix_waitpid(r4.pid, 0).err, ECHILD)
+
+
+def spawn_cases(t: T, label: str, fork: bool) -> None:
+    # stdout to a file descriptor, env, cwd, group, session
+    outp: str = BASE + "/spawn-out-" + label
+    fo: int = posix_open(outp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 420)
+    sp: PosixSpawn = PosixSpawn("/bin/sh")
+    sp.use_fork = fork
+    sp.argv = ["sh", "-c", "echo \"$PWD|$MYVAR|$0\"; pwd -P"]
+    sp.use_env = True
+    sp.envp = ["MYVAR=hello world", "PWD=/stale"]
+    sp.cwd = "/usr"
+    sp.stdout_fd = fo
+    r: PosixSpawned = posix_spawn_process(sp)
+    posix_close(fo)
+    t.ok(label + ": started", r.pid > 0 and r.err == 0)
+    posix_waitpid(r.pid, 0)
+    t.eq_str(label + ": env, cwd, argv0, redirected stdout", read_file(outp), "/usr|hello world|sh\n/usr\n")
+    # stdin from a file, stderr to the same descriptor
+    inp: str = BASE + "/spawn-in-" + label
+    write_file(inp, "line from file\n", 420)
+    fi: int = posix_open(inp, O_RDONLY | O_CLOEXEC, 0)
+    fe: int = posix_open(outp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 420)
+    sp2: PosixSpawn = PosixSpawn("/bin/sh")
+    sp2.use_fork = fork
+    sp2.argv = ["sh", "-c", "cat; echo to-stderr >&2"]
+    sp2.stdin_fd = fi
+    sp2.stdout_fd = fe
+    sp2.stderr_fd = fe
+    r2: PosixSpawned = posix_spawn_process(sp2)
+    posix_close(fi)
+    posix_close(fe)
+    posix_waitpid(r2.pid, 0)
+    t.eq_str(label + ": stdin file and merged stderr", read_file(outp), "line from file\nto-stderr\n")
+    # source descriptors below 3 (the caller's own 0/1/2) are moved out of the way
+    p: PosixPipe = posix_pipe2(O_CLOEXEC)
+    saved: int = posix_dup(1)
+    posix_dup2(p.write_fd, 1)
+    sp3: PosixSpawn = PosixSpawn("/bin/echo")
+    sp3.use_fork = fork
+    sp3.argv = ["echo", "via fd 1"]
+    sp3.stdout_fd = 1
+    r3: PosixSpawned = posix_spawn_process(sp3)
+    posix_dup2(saved, 1)
+    posix_close(saved)
+    posix_close(p.write_fd)
+    posix_waitpid(r3.pid, 0)
+    t.eq_str(label + ": a source fd of 1", posix_utf8_text(posix_read_all(p.read_fd, 1000).data), "via fd 1\n")
+    posix_close(p.read_fd)
+    # process group and session
+    pg: PosixSpawn = PosixSpawn("/bin/sleep")
+    pg.use_fork = fork
+    pg.argv = ["sleep", "30"]
+    pg.new_pgroup = True
+    r4: PosixSpawned = posix_spawn_process(pg)
+    t.eq_int(label + ": leads its own group", posix_getpgid(r4.pid), r4.pid)
+    t.ok(label + ": group differs from ours", posix_getpgid(r4.pid) != posix_getpgid(0))
+    t.eq_int(label + ": killpg", posix_killpg(r4.pid, SIGKILL), 0)
+    t.ok(label + ": killed", posix_waitpid(r4.pid, 0).signal == 9)
+    ss: PosixSpawn = PosixSpawn("/bin/sleep")
+    ss.use_fork = fork
+    ss.argv = ["sleep", "30"]
+    ss.new_session = True
+    r5: PosixSpawned = posix_spawn_process(ss)
+    t.eq_int(label + ": new session", posix_getsid(r5.pid), r5.pid)
+    posix_kill(r5.pid, SIGKILL)
+    posix_waitpid(r5.pid, 0)
+    # the child starts clean
+    posix_sigblock([SIGUSR1])
+    posix_signal_ignore(SIGPIPE)
+    cl: PosixSpawn = PosixSpawn("/bin/sh")
+    cl.use_fork = fork
+    cl.argv = ["sh", "-c", "grep -E '^(SigBlk|SigIgn)' /proc/self/status | tr -d '\\t'"]
+    po: PosixPipe = posix_pipe2(O_CLOEXEC)
+    cl.stdout_fd = po.write_fd
+    r6: PosixSpawned = posix_spawn_process(cl)
+    posix_close(po.write_fd)
+    out6: str = posix_utf8_text(posix_read_all(po.read_fd, 1000).data)
+    posix_close(po.read_fd)
+    posix_waitpid(r6.pid, 0)
+    posix_sigunblock([SIGUSR1])
+    posix_signal_default(SIGPIPE)
+    t.eq_str(label + ": empty mask, SIGPIPE default", out6, "SigBlk:0000000000000000\nSigIgn:0000000000000000\n")
+    # failures come back as errors and leave nothing behind
+    for bad in [["/dmv/missing", "ENOENT"], ["/etc/hostname", "EACCES"], ["/tmp", "EACCES"], ["/etc/hostname/x", "ENOTDIR"]]:
+        b: PosixSpawn = PosixSpawn(bad[0])
+        b.use_fork = fork
+        b.argv = ["x"]
+        rb: PosixSpawned = posix_spawn_process(b)
+        t.eq_str(label + ": " + bad[0], posix_errno_name(rb.err), bad[1])
+        t.eq_int(label + ": no pid", rb.pid, 0)
+    nc: PosixSpawn = PosixSpawn("/bin/true")
+    nc.use_fork = fork
+    nc.argv = ["true"]
+    nc.cwd = "/dmv/missing"
+    t.eq_int(label + ": cwd missing", posix_spawn_process(nc).err, ENOENT)
+    nc.cwd = "/etc/hostname"
+    t.eq_int(label + ": cwd is a file", posix_spawn_process(nc).err, ENOTDIR)
+    write_file(BASE + "/noshebang", "echo hi\n", 493)
+    ns: PosixSpawn = PosixSpawn(BASE + "/noshebang")
+    ns.use_fork = fork
+    ns.argv = ["x"]
+    t.eq_int(label + ": text without #! is ENOEXEC, no shell", posix_spawn_process(ns).err, ENOEXEC)
+    hugearg: list[str] = []
+    k: int = 0
+    xs: list[str] = []
+    while k < 100000:
+        xs.append("x")
+        k += 1
+    one: str = "".join(xs)
+    k = 0
+    hugearg.append("true")
+    while k < 40:
+        hugearg.append(one)
+        k += 1
+    eb: PosixSpawn = PosixSpawn("/bin/true")
+    eb.use_fork = fork
+    eb.argv = hugearg
+    t.eq_int(label + ": argument list too long", posix_spawn_process(eb).err, E2BIG)
+    nb: PosixSpawn = PosixSpawn("/bin/true")
+    nb.use_fork = fork
+    nb.argv = ["tr\u0000ue"]
+    t.eq_int(label + ": NUL in argument", posix_spawn_process(nb).err, EINVAL)
+    t.eq_int(label + ": no zombie after failures", posix_waitpid(-1, WNOHANG).err, ECHILD)
+    # relative program resolved after chdir (fork path) or before (libc path) - only absolute is portable
+    # exec by name of a script with #!
+    write_file(BASE + "/withshebang", "#!/bin/sh\necho script ran\n", 493)
+    ws: PosixSpawn = PosixSpawn(BASE + "/withshebang")
+    ws.use_fork = fork
+    ws.argv = ["withshebang"]
+    po2: PosixPipe = posix_pipe2(O_CLOEXEC)
+    ws.stdout_fd = po2.write_fd
+    rws: PosixSpawned = posix_spawn_process(ws)
+    posix_close(po2.write_fd)
+    t.eq_str(label + ": script with #!", posix_utf8_text(posix_read_all(po2.read_fd, 100).data), "script ran\n")
+    posix_close(po2.read_fd)
+    posix_waitpid(rws.pid, 0)
+
+
+def test_spawn(t: T) -> None:
+    spawn_cases(t, "libc", False)
+    spawn_cases(t, "fork", True)
+    # pdeathsig: the child dies when its parent does. The middle process starts the sleeper and
+    # exits at once.
+    pp: PosixPipe = posix_pipe2(O_CLOEXEC)
+    mid: int = posix_fork()
+    if mid == 0:
+        sl: PosixSpawn = PosixSpawn("/bin/sleep")
+        sl.argv = ["sleep", "30"]
+        sl.pdeathsig = SIGKILL
+        sr: PosixSpawned = posix_spawn_process(sl)
+        b: list[int] = posix_utf8_bytes(str(sr.pid))
+        posix_write_all(pp.write_fd, b)
+        posix_exit_now(0)
+    posix_close(pp.write_fd)
+    pidtext: str = posix_utf8_text(posix_read_all(pp.read_fd, 100).data)
+    posix_close(pp.read_fd)
+    posix_waitpid(mid, 0)
+    victim: int = int(pidtext)
+    waited: int = 0
+    while waited < 2000:
+        info: PosixProcInfo = posix_proc_info(victim)
+        if not info.ok or info.state == "Z":
+            break
+        posix_sleep_ms(10)
+        waited += 10
+    info2: PosixProcInfo = posix_proc_info(victim)
+    t.ok("pdeathsig: the sleeper died with its parent", not info2.ok or info2.state == "Z")
+    t.eq_int("get_pdeathsig of the caller", posix_get_pdeathsig(), 0)
+    t.eq_int("set_pdeathsig", posix_set_pdeathsig(SIGTERM), 0)
+    t.eq_int("get_pdeathsig after", posix_get_pdeathsig(), SIGTERM)
+    posix_set_pdeathsig(0)
+    # fork + execve by hand
+    po: PosixPipe = posix_pipe2(O_CLOEXEC)
+    c: int = posix_fork()
+    if c == 0:
+        posix_dup2(po.write_fd, 1)
+        rc: int = posix_execve("/usr/bin/printenv", ["printenv", "ONLY"], ["ONLY=exec env"])
+        posix_exit_now(40 + (-rc))
+    posix_close(po.write_fd)
+    t.eq_str("execve with an environment", posix_utf8_text(posix_read_all(po.read_fd, 100).data), "exec env\n")
+    posix_close(po.read_fd)
+    t.eq_int("execve child exit", posix_waitpid(c, 0).code, 0)
+    c2: int = posix_fork()
+    if c2 == 0:
+        rc2: int = posix_execve("/dmv/none", ["x"], [])
+        posix_exit_now(-rc2)
+    t.eq_int("execve failure returns -errno in the child", posix_waitpid(c2, 0).code, ENOENT)
+    c3: int = posix_fork()
+    if c3 == 0:
+        rc3: int = posix_execv("/usr/bin/test", ["test", "-n", "x"])
+        posix_exit_now(99)
+    t.eq_int("execv", posix_waitpid(c3, 0).code, 0)
+
+
+def test_tree(t: T) -> None:
+    info: PosixProcInfo = posix_parse_proc_stat("1234 (a) (b c) S 55 66 77 1 2 3")
+    t.ok("comm with parentheses and spaces", info.ok and info.comm == "a) (b c" and info.state == "S" and info.ppid == 55 and info.pgrp == 66 and info.session == 77 and info.pid == 1234)
+    t.ok("garbage", not posix_parse_proc_stat("nonsense").ok and not posix_parse_proc_stat("1 (x) S").ok)
+    me: PosixProcInfo = posix_proc_info(posix_getpid())
+    t.ok("own info", me.ok and me.pid == posix_getpid() and me.ppid == posix_getppid() and me.pgrp == posix_getpgid(0) and me.session == posix_getsid(0))
+    t.eq_str("comm", me.comm, "test_posix")
+    t.ok("gone process", not posix_proc_info(2000000000).ok)
+    t.ok("pids include self and 1", posix_getpid() in posix_proc_pids() and 1 in posix_proc_pids())
+    # a tree: sh -> (sh -> sleep, sleep)
+    pp: PosixPipe = posix_pipe2(O_CLOEXEC)
+    sp: PosixSpawn = PosixSpawn("/bin/sh")
+    sp.argv = ["sh", "-c", "(sleep 60 & echo $! ; wait) & sleep 60 & echo $!; wait"]
+    sp.stdout_fd = pp.write_fd
+    sp.new_pgroup = True
+    r: PosixSpawned = posix_spawn_process(sp)
+    posix_close(pp.write_fd)
+    posix_sleep_ms(300)
+    root: int = r.pid
+    desc: list[int] = posix_proc_descendants(root)
+    t.ok("descendants found (" + str(len(desc)) + ")", len(desc) >= 3)
+    kids: list[int] = posix_proc_children(root)
+    t.ok("children are a subset", len(kids) >= 2 and len(kids) < len(desc))
+    for k in kids:
+        t.ok("child's parent is root", posix_proc_info(k).ppid == root)
+    t.ok("root not among its descendants", root not in desc)
+    n: int = posix_kill_tree(root, SIGKILL)
+    t.eq_int("kill_tree counts everyone", n, len(desc) + 1)
+    posix_waitpid(root, 0)
+    gone: bool = True
+    waited: int = 0
+    while waited < 1000:
+        gone = True
+        for d in desc:
+            inf: PosixProcInfo = posix_proc_info(d)
+            if inf.ok and inf.state != "Z":
+                gone = False
+        if gone:
+            break
+        posix_sleep_ms(10)
+        waited += 10
+    t.ok("every descendant is gone", gone)
+    posix_close(pp.read_fd)
+    t.eq_int("kill_tree of nothing", posix_kill_tree(2000000000, SIGKILL), -ESRCH)
+    t.eq_int("kill_tree refuses SIGSTOP", posix_kill_tree(root, SIGSTOP), -EINVAL)
+    # a TERM-able tree: the signal is delivered even though the tree was stopped to be found
+    sp2: PosixSpawn = PosixSpawn("/bin/sh")
+    sp2.argv = ["sh", "-c", "sleep 60 & wait"]
+    r2: PosixSpawned = posix_spawn_process(sp2)
+    posix_sleep_ms(200)
+    t.ok("TERM tree", posix_kill_tree(r2.pid, SIGTERM) >= 2)
+    w2: PosixWait = posix_waitpid(r2.pid, 0)
+    t.ok("root died of SIGTERM, not stuck stopped", w2.signaled and w2.signal == SIGTERM)
+
+
+def proc_write(path: str, text: str) -> int:
+    fd: int = posix_open(path, O_WRONLY | O_CLOEXEC, 0)
+    if fd < 0:
+        return fd
+    r: int = posix_write_all(fd, posix_utf8_bytes(text))
+    posix_close(fd)
+    return r
+
+
+def test_ioctl_mount(t: T) -> None:
+    pt: int = posix_open("/dev/ptmx", O_RDWR | O_NOCTTY | O_CLOEXEC, 0)
+    if pt < 0:
+        print("  skipped: no /dev/ptmx (" + posix_errno_name(-pt) + ")")
+    else:
+        t.eq_int("set window size", posix_set_winsize(pt, 24, 80, 640, 480), 0)
+        ws: PosixWinsize = posix_get_winsize(pt)
+        t.ok("window size round trip", ws.err == 0 and ws.rows == 24 and ws.cols == 80 and ws.xpixel == 640 and ws.ypixel == 480)
+        t.eq_int("resize", posix_set_winsize(pt, 50, 132, 0, 0), 0)
+        t.eq_int("rows", posix_get_winsize(pt).rows, 50)
+        t.eq_int("cols", posix_get_winsize(pt).cols, 132)
+        t.ok("a pty master is a tty", posix_isatty(pt))
+        posix_close(pt)
+    pp: PosixPipe = posix_pipe2(O_CLOEXEC)
+    t.eq_int("window size of a pipe", posix_get_winsize(pp.read_fd).err, ENOTTY)
+    t.eq_int("ioctl on a bad fd", posix_ioctl(999, TIOCGWINSZ, 0), -EBADF)
+    # mount: refused for an ordinary user, allowed inside a user + mount namespace
+    md: str = BASE + "/mnt"
+    posix_mkdir(md, 493)
+    if posix_geteuid() != 0:
+        t.eq_int("mount without privilege", posix_mount("tmpfs", md, "tmpfs", 0, ""), -EPERM)
+        t.ok("umount without privilege", posix_umount(md, 0) < 0)
+    pid: int = posix_fork()
+    if pid == 0:
+        uid: int = posix_getuid()
+        gid: int = posix_getgid()
+        u: int = posix_unshare(CLONE_NEWUSER | CLONE_NEWNS)
+        if u < 0:
+            posix_exit_now(100 + (-u) % 100)
+        if proc_write("/proc/self/setgroups", "deny") < 0:
+            posix_exit_now(70)
+        if proc_write("/proc/self/uid_map", "0 " + str(uid) + " 1") < 0:
+            posix_exit_now(71)
+        if proc_write("/proc/self/gid_map", "0 " + str(gid) + " 1") < 0:
+            posix_exit_now(72)
+        m: int = posix_mount("tmpfs", md, "tmpfs", MS_NOSUID | MS_NODEV, "size=1m,mode=1777")
+        if m < 0:
+            posix_exit_now(200 + (-m) % 50)
+        mi: str = read_file("/proc/self/mountinfo")
+        if (" " + md + " ") not in mi:
+            posix_exit_now(60)
+        write_file(md + "/inside", "data", 420)
+        if posix_stat(md + "/inside").size != 4:
+            posix_exit_now(61)
+        if posix_statfs(md).fs_type != 16914836:
+            posix_exit_now(62)
+        # a read-only bind mount of /etc/hostname over a file, then remount
+        if posix_mount("", md, "", MS_REMOUNT | MS_RDONLY | MS_NOSUID | MS_NODEV, "size=1m,mode=1777") < 0:
+            posix_exit_now(63)
+        if posix_open(md + "/inside", O_WRONLY, 0) != -EROFS:
+            posix_exit_now(64)
+        if posix_umount(md, 0) < 0:
+            posix_exit_now(65)
+        if posix_stat(md + "/inside").err != ENOENT:
+            posix_exit_now(66)
+        posix_exit_now(0)
+    w: PosixWait = posix_waitpid(pid, 0)
+    if w.code >= 100 and w.code < 200:
+        print("  skipped: unshare(CLONE_NEWUSER | CLONE_NEWNS) refused: " + posix_errno_name(w.code - 100))
+        t.ok("mount (skipped, no user namespaces)", True)
+    else:
+        t.eq_int("mount, statfs, remount read-only, umount inside a user namespace", w.code, 0)
+    t.eq_int("the namespace did not leak out", posix_stat(md + "/inside").err, ENOENT)
+    t.ok("mount with a bad type", posix_mount("x", md, "no-such-fs", 0, "") < 0)
+
+
+def main() -> None:
+    t: T = T("posix")
+    capture(["/bin/rm", "-rf", BASE])
+    posix_mkdir(BASE, 493)
+    test_errno(t)
+    test_files(t)
+    test_descriptors(t)
+    test_paths(t)
+    test_stat(t)
+    test_dirs(t)
+    test_host(t)
+    test_signals(t)
+    test_wait(t)
+    test_spawn(t)
+    test_tree(t)
+    test_ioctl_mount(t)
+    capture(["/bin/rm", "-rf", BASE])
+    t.finish()
+
+
+main()

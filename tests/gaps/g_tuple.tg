@@ -1,0 +1,8 @@
+def pair(a: int) -> tuple[int, int]:
+    return (a, a + 1)
+
+def main() -> None:
+    x, y = pair(3)
+    print(x, y)
+
+main()

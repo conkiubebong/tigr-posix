@@ -1,0 +1,8 @@
+@extern("C", dll="libc.so.6", name="strlen")
+def c_strlen(s: str) -> int:
+    pass
+
+def main() -> None:
+    print(c_strlen("hello"))
+
+main()

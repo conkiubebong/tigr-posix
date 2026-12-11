@@ -1,0 +1,971 @@
+# posix_proc.tg - processes and signals on Linux: fork, execve, a spawn that reports exec
+# failures, waitpid with decoded status, kill and process groups, a process tree from /proc,
+# signal masks, ignoring and defaulting signals, and signalfd (the way a Tigr program receives
+# signals: it has no handler functions, so it blocks the signal and reads it from a descriptor).
+#
+# Same conventions as posix.tg: a number >= 0 is the result, -errno a failure; classes with an
+# `err` field where one number is not enough. Linux x86-64, glibc.
+#
+# Origin: the shape of `spawn` follows Go's syscall.forkExec (fork, the child does its setup with
+# system calls only, an O_CLOEXEC pipe carries the child's errno back to the parent) and Rust's
+# std::sys::process::unix (signal mask and SIGPIPE reset, O_CLOEXEC pipe); wait status
+# decoding is the libc W* macros. See LICENSE-UPSTREAM.
+
+import mem
+from posix_const import *
+from posix import *
+
+@extern("C", dll="libc.so.6", name="fork")
+def _c_fork() -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="_exit")
+def _c_exit_now(code: i32) -> None:
+    pass
+
+@extern("C", dll="libc.so.6", name="execve")
+def _c_execve(path: int, argv: int, envp: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="execv")
+def _c_execv(path: int, argv: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="waitpid")
+def _c_waitpid(pid: i32, status: int, flags: i32) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="kill")
+def _c_kill(pid: i32, sig: i32) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="getpgid")
+def _c_getpgid(pid: i32) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="setpgid")
+def _c_setpgid(pid: i32, pgid: i32) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="getsid")
+def _c_getsid(pid: i32) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="setsid")
+def _c_setsid() -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="setuid")
+def _c_setuid(uid: u32) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="setgid")
+def _c_setgid(gid: u32) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="sigprocmask")
+def _c_sigprocmask(how: i32, set: int, old: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="sigpending")
+def _c_sigpending(set: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="sigaction")
+def _c_sigaction(sig: i32, act: int, old: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="signal")
+def _c_signal(sig: i32, handler: int) -> int:
+    pass
+
+@extern("C", dll="libc.so.6", name="signalfd")
+def _c_signalfd(fd: i32, mask: int, flags: i32) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="prctl")
+def _c_prctl(option: i32, arg2: int, arg3: int, arg4: int, arg5: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="posix_spawn")
+def _s_spawn(pid: int, path: int, fa: int, attr: int, argv: int, envp: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="posix_spawn_file_actions_init")
+def _s_fa_init(fa: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="posix_spawn_file_actions_destroy")
+def _s_fa_destroy(fa: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="posix_spawn_file_actions_adddup2")
+def _s_fa_dup2(fa: int, fd: i32, newfd: i32) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="posix_spawn_file_actions_addchdir_np")
+def _s_fa_chdir(fa: int, path: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="posix_spawnattr_init")
+def _s_attr_init(attr: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="posix_spawnattr_destroy")
+def _s_attr_destroy(attr: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="posix_spawnattr_setflags")
+def _s_attr_flags(attr: int, flags: i32) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="posix_spawnattr_setpgroup")
+def _s_attr_pgroup(attr: int, pgroup: i32) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="posix_spawnattr_setsigmask")
+def _s_attr_sigmask(attr: int, set: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="posix_spawnattr_setsigdefault")
+def _s_attr_sigdefault(attr: int, set: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="dup3")
+def _p_dup3(old: i32, new: i32, flags: i32) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="write")
+def _p_write(fd: i32, buf: int, n: int) -> int:
+    pass
+
+@extern("C", dll="libc.so.6", name="__errno_location")
+def _p_errno_location() -> int:
+    pass
+
+@extern("C", dll="libc.so.6", name="chdir")
+def _p_chdir(path: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="unshare")
+def _p_unshare(flags: i32) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="exit")
+def _p_exit(code: i32) -> None:
+    pass
+
+@extern("C", dll="libc.so.6", name="strsignal")
+def _c_strsignal(sig: i32) -> int:
+    pass
+
+# ------------------------------------------------------------------------- identity
+
+def posix_getpgid(pid: int) -> int:
+    """The process group of pid (0 = the caller): the group id or -errno."""
+    r: int = int(_c_getpgid(i32(pid)))
+    if r < 0:
+        return -posix_errno()
+    return r
+
+def posix_setpgid(pid: int, pgid: int) -> int:
+    """setpgid(2); setpgid(0, 0) makes the caller the leader of a new group."""
+    if int(_c_setpgid(i32(pid), i32(pgid))) != 0:
+        return -posix_errno()
+    return 0
+
+def posix_getsid(pid: int) -> int:
+    r: int = int(_c_getsid(i32(pid)))
+    if r < 0:
+        return -posix_errno()
+    return r
+
+def posix_setsid() -> int:
+    """Start a new session (and group): the new session id or -errno (EPERM for a group leader)."""
+    r: int = int(_c_setsid())
+    if r < 0:
+        return -posix_errno()
+    return r
+
+def posix_setuid(uid: int) -> int:
+    if int(_c_setuid(u32(uid))) != 0:
+        return -posix_errno()
+    return 0
+
+def posix_setgid(gid: int) -> int:
+    if int(_c_setgid(u32(gid))) != 0:
+        return -posix_errno()
+    return 0
+
+def posix_set_pdeathsig(sig: int) -> int:
+    """prctl(PR_SET_PDEATHSIG): the caller gets `sig` when its parent dies (0 clears it)."""
+    if int(_c_prctl(i32(PR_SET_PDEATHSIG), sig, 0, 0, 0)) != 0:
+        return -posix_errno()
+    return 0
+
+def posix_get_pdeathsig() -> int:
+    """The parent-death signal of the caller (prctl(PR_GET_PDEATHSIG)); 0 = none, -errno."""
+    b: int = posix_alloc(8)
+    r: int = int(_c_prctl(i32(PR_GET_PDEATHSIG), b, 0, 0, 0))
+    e: int = posix_errno()
+    v: int = mem.read_i32(b)
+    posix_free(b)
+    if r != 0:
+        return -e
+    return v
+
+def posix_unshare(flags: int) -> int:
+    """unshare(2) with CLONE_NEW* flags: leave shared namespaces (an unprivileged program may
+    combine CLONE_NEWUSER with CLONE_NEWNS to mount inside its own namespace). The caller must
+    be single-threaded for CLONE_NEWUSER, which a Tigr program is. 0 or -errno."""
+    if int(_p_unshare(i32(flags))) != 0:
+        return -posix_errno()
+    return 0
+
+def posix_exit(code: int) -> None:
+    """exit(3): end the process with `code` (0..255) after libc flushes and runs its exit
+    handlers. Needed on the Linux target of DaoMai 0.2.4, where `sys.exit(n)` and an uncaught
+    error both leave the process status 0 (see the README, Compiler gaps)."""
+    _p_exit(i32(code))
+
+def posix_exit_now(code: int) -> None:
+    """_exit(2): end the process at once, without flushing anything. For the child of
+    posix_fork that could not exec."""
+    _c_exit_now(i32(code))
+
+# --------------------------------------------------------------------- fork, exec
+
+def posix_fork() -> int:
+    """fork(2): the child's pid in the parent, 0 in the child, or -errno. Only the calling
+    thread continues in the child, so the child must do little (set up descriptors, then
+    posix_execve or posix_exit_now); for starting a program use posix_spawn_process, which does it
+    right and reports an exec failure."""
+    r: int = int(_c_fork())
+    if r < 0:
+        return -posix_errno()
+    return r
+
+def posix_execve(path: str, argv: list[str], envp: list[str]) -> int:
+    """execve(2). Returns only on failure: -errno."""
+    if posix_has_nul(path):
+        return -EINVAL
+    pp: int = posix_cstr(path)
+    pa: int = posix_str_array(argv)
+    pe: int = posix_str_array(envp)
+    _c_execve(pp, pa, pe)
+    e: int = posix_errno()
+    posix_free(pp)
+    posix_free(pa)
+    posix_free(pe)
+    return -e
+
+def posix_execv(path: str, argv: list[str]) -> int:
+    """execv(3): like posix_execve with the process's current environment."""
+    if posix_has_nul(path):
+        return -EINVAL
+    pp: int = posix_cstr(path)
+    pa: int = posix_str_array(argv)
+    _c_execv(pp, pa)
+    e: int = posix_errno()
+    posix_free(pp)
+    posix_free(pa)
+    return -e
+
+# --------------------------------------------------------------------------- wait
+
+class PosixWait:
+    """A decoded wait status. `pid` is the child reported (0: WNOHANG and none ready). Exactly
+    one of exited / signaled / stopped / continued is True for a real report.
+    exited: `code` is the exit code. signaled: `signal` ended it, `core` tells a core dump.
+    stopped: `signal` stopped it."""
+    err: int
+    pid: int
+    status: int
+    exited: bool
+    code: int
+    signaled: bool
+    signal: int
+    core: bool
+    stopped: bool
+    continued: bool
+
+    def __init__(self) -> None:
+        self.err = 0
+        self.pid = 0
+        self.status = 0
+        self.exited = False
+        self.code = 0
+        self.signaled = False
+        self.signal = 0
+        self.core = False
+        self.stopped = False
+        self.continued = False
+
+def posix_decode_wait_status(status: int) -> PosixWait:
+    """The libc WIFEXITED / WEXITSTATUS / WIFSIGNALED / WTERMSIG / WCOREDUMP / WIFSTOPPED /
+    WSTOPSIG / WIFCONTINUED macros on a raw status."""
+    w: PosixWait = PosixWait()
+    w.status = status
+    low: int = status & 127
+    if status == 65535:
+        w.continued = True
+    elif (status & 255) == 127:
+        w.stopped = True
+        w.signal = (status >> 8) & 255
+    elif low == 0:
+        w.exited = True
+        w.code = (status >> 8) & 255
+    else:
+        w.signaled = True
+        w.signal = low
+        w.core = (status & 128) != 0
+    return w
+
+def posix_waitpid(pid: int, flags: int) -> PosixWait:
+    """waitpid(2) (pid -1 = any child, 0 = same group, < -1 = group -pid). EINTR is retried.
+    With WNOHANG and nothing to report: pid == 0 and err == 0. err is ECHILD when there is no
+    such child."""
+    st: int = posix_alloc(8)
+    res: PosixWait = PosixWait()
+    if st == 0:
+        res.err = ENOMEM
+        return res
+    r: int = 0
+    while True:
+        r = int(_c_waitpid(i32(pid), st, i32(flags)))
+        if r >= 0 or posix_errno() != EINTR:
+            break
+    e: int = posix_errno()
+    status: int = mem.read_i32(st)
+    posix_free(st)
+    if r < 0:
+        res.err = e
+        return res
+    if r == 0:
+        return res
+    res = posix_decode_wait_status(status)
+    res.pid = r
+    return res
+
+def posix_signal_name(sig: int) -> str:
+    """"SIGKILL" for 9; "SIG<n>" for a real-time or unknown number."""
+    if sig > 0 and sig < len(POSIX_SIGNAL_NAMES) and POSIX_SIGNAL_NAMES[sig] != "":
+        return POSIX_SIGNAL_NAMES[sig]
+    return "SIG" + str(sig)
+
+def posix_strsignal(sig: int) -> str:
+    """glibc's text for a signal ("Killed", "Terminated")."""
+    return posix_str_at(_c_strsignal(i32(sig)))
+
+def posix_wait_status_text(w: PosixWait) -> str:
+    """Rust's Display of an ExitStatus: "exit status: 3", "signal: 9 (SIGKILL)",
+    "signal: 11 (SIGSEGV) (core dumped)", "stopped (not terminated) by signal: 19 (SIGSTOP)",
+    "continued (WIFCONTINUED)"."""
+    if w.exited:
+        return "exit status: " + str(w.code)
+    if w.signaled:
+        t: str = "signal: " + str(w.signal) + " (" + posix_signal_name(w.signal) + ")"
+        if w.core:
+            t = t + " (core dumped)"
+        return t
+    if w.stopped:
+        return "stopped (not terminated) by signal: " + str(w.signal) + " (" + posix_signal_name(w.signal) + ")"
+    if w.continued:
+        return "continued (WIFCONTINUED)"
+    return "unrecognised wait status: " + str(w.status)
+
+# ------------------------------------------------------------------------- signals
+
+def posix_kill(pid: int, sig: int) -> int:
+    """kill(2): 0 or -errno. Signal 0 only tests that the process exists (-ESRCH: it does not;
+    -EPERM: it does, but is not yours). pid 0 means the caller's group, -1 everything allowed."""
+    if int(_c_kill(i32(pid), i32(sig))) != 0:
+        return -posix_errno()
+    return 0
+
+def posix_killpg(pgid: int, sig: int) -> int:
+    """Signal every process of group pgid (kill(-pgid, sig))."""
+    if pgid <= 1:
+        return -EINVAL
+    return posix_kill(-pgid, sig)
+
+def posix_raise(sig: int) -> int:
+    return posix_kill(posix_getpid(), sig)
+
+def _sigset(sigs: list[int]) -> int:
+    """A native 128-byte sigset_t holding `sigs` (bit n-1 for signal n)."""
+    b: int = posix_alloc(128)
+    for s in sigs:
+        if s >= 1 and s <= 64:
+            at: int = b + ((s - 1) >> 3)
+            mem.write_u8(at, mem.read_u8(at) | (1 << ((s - 1) & 7)))
+    return b
+
+def _sigset_list(b: int) -> list[int]:
+    out: list[int] = []
+    s: int = 1
+    while s <= 64:
+        if (mem.read_u8(b + ((s - 1) >> 3)) & (1 << ((s - 1) & 7))) != 0:
+            out.append(s)
+        s += 1
+    return out
+
+def posix_sigmask(how: int, sigs: list[int]) -> int:
+    """sigprocmask(2) with SIG_BLOCK, SIG_UNBLOCK or SIG_SETMASK on the set `sigs`: 0 or -errno.
+    Block a signal here before reading it from posix_signalfd."""
+    b: int = _sigset(sigs)
+    r: int = int(_c_sigprocmask(i32(how), b, 0))
+    e: int = posix_errno()
+    posix_free(b)
+    if r != 0:
+        return -e
+    return 0
+
+def posix_sigblock(sigs: list[int]) -> int:
+    return posix_sigmask(SIG_BLOCK, sigs)
+
+def posix_sigunblock(sigs: list[int]) -> int:
+    return posix_sigmask(SIG_UNBLOCK, sigs)
+
+def posix_sigblocked() -> list[int]:
+    """The signals the caller currently blocks."""
+    b: int = posix_alloc(128)
+    out: list[int] = []
+    if int(_c_sigprocmask(i32(SIG_BLOCK), 0, b)) == 0:
+        out = _sigset_list(b)
+    posix_free(b)
+    return out
+
+def posix_sigpending() -> list[int]:
+    """Blocked signals that have arrived and wait."""
+    b: int = posix_alloc(128)
+    out: list[int] = []
+    if int(_c_sigpending(b)) == 0:
+        out = _sigset_list(b)
+    posix_free(b)
+    return out
+
+def posix_signal_disposition(sig: int, handler: int) -> int:
+    """sigaction(2) with SIG_DFL (0) or SIG_IGN (1) as the action (the only dispositions a Tigr
+    program can install: it cannot give libc a function to call). 0 or -errno."""
+    if handler != SIG_DFL and handler != SIG_IGN:
+        return -EINVAL
+    act: int = posix_alloc(152)
+    mem.write_u64(act, handler)
+    r: int = int(_c_sigaction(i32(sig), act, 0))
+    e: int = posix_errno()
+    posix_free(act)
+    if r != 0:
+        return -e
+    return 0
+
+def posix_signal_ignore(sig: int) -> int:
+    return posix_signal_disposition(sig, SIG_IGN)
+
+def posix_signal_default(sig: int) -> int:
+    return posix_signal_disposition(sig, SIG_DFL)
+
+def posix_signal_is_ignored(sig: int) -> bool:
+    """True when the disposition of `sig` is SIG_IGN."""
+    old: int = posix_alloc(152)
+    r: int = int(_c_sigaction(i32(sig), 0, old))
+    h: int = mem.read_u64(old)
+    posix_free(old)
+    return r == 0 and h == SIG_IGN
+
+def posix_signalfd(sigs: list[int], flags: int) -> int:
+    """A descriptor that becomes readable when one of `sigs` (which must be blocked, see
+    posix_sigblock) arrives; flags SFD_NONBLOCK | SFD_CLOEXEC. The descriptor or -errno."""
+    b: int = _sigset(sigs)
+    r: int = int(_c_signalfd(i32(-1), b, i32(flags)))
+    e: int = posix_errno()
+    posix_free(b)
+    if r < 0:
+        return -e
+    return r
+
+class PosixSigInfo:
+    """One signal read from a signalfd. err is EAGAIN when none waits (non-blocking)."""
+    err: int
+    signo: int
+    pid: int
+    uid: int
+    status: int
+    code: int
+
+    def __init__(self) -> None:
+        self.err = 0
+        self.signo = 0
+        self.pid = 0
+        self.uid = 0
+        self.status = 0
+        self.code = 0
+
+def posix_signalfd_read(fd: int) -> PosixSigInfo:
+    res: PosixSigInfo = PosixSigInfo()
+    data: list[int] = []
+    r: int = posix_read(fd, data, 128)
+    if r < 0:
+        res.err = -r
+        return res
+    if r < 128:
+        res.err = EIO
+        return res
+    res.signo = data[0] | (data[1] << 8) | (data[2] << 16) | (data[3] << 24)
+    res.code = data[8] | (data[9] << 8) | (data[10] << 16) | (data[11] << 24)
+    res.pid = data[12] | (data[13] << 8) | (data[14] << 16) | (data[15] << 24)
+    res.uid = data[16] | (data[17] << 8) | (data[18] << 16) | (data[19] << 24)
+    res.status = data[40] | (data[41] << 8) | (data[42] << 16) | (data[43] << 24)
+    return res
+
+# ---------------------------------------------------------------------------- spawn
+
+class PosixSpawn:
+    """How to start a program (the Tigr counterpart of Go's os.ProcAttr and SysProcAttr).
+
+    path        the file to execute (no PATH search here; tigr-process searches)
+    argv        the argument vector including argv[0]
+    envp        the environment as "NAME=value"; used only when use_env is True, otherwise the
+                child inherits the caller's current environment
+    cwd         directory to chdir into in the child ("" = keep)
+    stdin_fd / stdout_fd / stderr_fd
+                descriptors to install as 0, 1 and 2 in the child; -1 leaves the caller's
+    new_pgroup  the child becomes the leader of a new process group (setpgid(0, 0)), so
+                posix_killpg reaches it and its descendants
+    new_session the child calls setsid (no controlling terminal)
+    pdeathsig   signal the child receives when the caller dies (0 = none; needs the fork path)
+    use_fork    start with fork + execve done by this module instead of libc posix_spawn. The
+                default (False) uses posix_spawn, which shares the memory of the caller with the
+                child until exec (a large heap is not copied: a 100 MB program still spawns in
+                about a millisecond) and needs glibc 2.29 (addchdir_np); pdeathsig forces True
+    The child's signal mask is always emptied and SIGPIPE set to its default (what Rust does),
+    so a child of a program that ignores SIGPIPE still sees a broken pipe like any other."""
+    path: str
+    argv: list[str]
+    envp: list[str]
+    use_env: bool
+    cwd: str
+    stdin_fd: int
+    stdout_fd: int
+    stderr_fd: int
+    new_pgroup: bool
+    new_session: bool
+    pdeathsig: int
+    use_fork: bool
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self.argv = []
+        self.envp = []
+        self.use_env = False
+        self.cwd = ""
+        self.stdin_fd = -1
+        self.stdout_fd = -1
+        self.stderr_fd = -1
+        self.new_pgroup = False
+        self.new_session = False
+        self.pdeathsig = 0
+        self.use_fork = False
+
+class PosixSpawned:
+    """The outcome of posix_spawn_process: pid > 0 and err == 0, or err (an errno) and `stage`
+    naming what failed in the child ("exec", "chdir", "dup2", "setsid", "setpgid", "fork"...)."""
+    pid: int
+    err: int
+    stage: str
+
+    def __init__(self) -> None:
+        self.pid = 0
+        self.err = 0
+        self.stage = ""
+
+def _stage_name(code: int) -> str:
+    if code == 1:
+        return "setsid"
+    if code == 2:
+        return "setpgid"
+    if code == 3:
+        return "sigprocmask"
+    if code == 4:
+        return "dup2"
+    if code == 5:
+        return "chdir"
+    if code == 6:
+        return "exec"
+    if code == 7:
+        return "prctl"
+    return "fork"
+
+def _high_fd(fd: int, made: list[int]) -> int:
+    """fd itself when it is >= 3, else a duplicate above 2 (recorded in `made` to close)."""
+    if fd < 0 or fd >= 3:
+        return fd
+    d: int = posix_fcntl(fd, F_DUPFD_CLOEXEC, 3)
+    if d >= 0:
+        made.append(d)
+        return d
+    return -1
+
+def posix_spawn_process(spec: PosixSpawn) -> PosixSpawned:
+    """Start a program (see PosixSpawn) through libc posix_spawn, or through the fork path when
+    `use_fork` or `pdeathsig` asks for it. On success the caller owns the child and must
+    posix_waitpid it; on failure `err` is the errno (exec failures such as ENOENT, EACCES and
+    ENOEXEC included) and nothing is left running."""
+    if spec.use_fork or spec.pdeathsig != 0 or not _kernel_formatted(spec):
+        return posix_spawn_fork(spec)
+    return _spawn_libc(spec)
+
+def _kernel_formatted(spec: PosixSpawn) -> bool:
+    """True when libc posix_spawn is safe for this file: it starts with an ELF header or `#!`.
+    Why: the FFI binds `posix_spawn` to its OLDEST glibc symbol version (GLIBC_2.2.5), which,
+    unlike the GLIBC_2.15 one that C programs get, quietly runs a file the kernel cannot execute
+    (no `#!`) through /bin/sh. Tigr programs are meant to start no shell, so every other kind of
+    file (and any unreadable or relative-to-cwd one) goes through the fork path, whose execve
+    reports ENOEXEC like Go does. A missing file also passes here: posix_spawn says ENOENT."""
+    if spec.cwd != "" and not spec.path.startswith("/"):
+        return False
+    fd: int = posix_open(spec.path, O_RDONLY | O_CLOEXEC, 0)
+    if fd < 0:
+        return True
+    head: list[int] = []
+    n: int = posix_read(fd, head, 4)
+    posix_close(fd)
+    if n >= 2 and head[0] == 35 and head[1] == 33:
+        return True
+    if n >= 4 and head[0] == 127 and head[1] == 69 and head[2] == 76 and head[3] == 70:
+        return True
+    return n < 2
+
+def _spawn_libc(spec: PosixSpawn) -> PosixSpawned:
+    res: PosixSpawned = PosixSpawned()
+    bad: bool = posix_has_nul(spec.path) or posix_has_nul(spec.cwd)
+    for a in spec.argv:
+        if posix_has_nul(a):
+            bad = True
+    for ev in spec.envp:
+        if posix_has_nul(ev):
+            bad = True
+    if bad:
+        res.err = EINVAL
+        res.stage = "prepare"
+        return res
+    made: list[int] = []
+    f_in: int = _high_fd(spec.stdin_fd, made)
+    f_out: int = _high_fd(spec.stdout_fd, made)
+    f_err: int = _high_fd(spec.stderr_fd, made)
+    path_c: int = posix_cstr(spec.path)
+    argv_c: int = posix_str_array(spec.argv)
+    envp_c: int = 0
+    own_env: bool = spec.use_env
+    if own_env:
+        envp_c = posix_str_array(spec.envp)
+    else:
+        envp_c = posix_environ_block()
+    fa: int = posix_alloc(80)
+    attr: int = posix_alloc(336)
+    sigs: int = posix_alloc(256)
+    pidp: int = posix_alloc(8)
+    cwd_c: int = 0
+    _s_fa_init(fa)
+    _s_attr_init(attr)
+    flags: int = POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF
+    # SIGPIPE (signal 13 = bit 12) back to its default; the signal mask empty
+    mem.write_u8(sigs + 1, 16)
+    _s_attr_sigdefault(attr, sigs)
+    _s_attr_sigmask(attr, sigs + 128)
+    if spec.new_pgroup:
+        flags = flags | POSIX_SPAWN_SETPGROUP
+        _s_attr_pgroup(attr, i32(0))
+    if spec.new_session:
+        flags = flags | POSIX_SPAWN_SETSID
+    _s_attr_flags(attr, i32(flags))
+    if f_in >= 0:
+        _s_fa_dup2(fa, i32(f_in), i32(0))
+    if f_out >= 0:
+        _s_fa_dup2(fa, i32(f_out), i32(1))
+    if f_err >= 0:
+        _s_fa_dup2(fa, i32(f_err), i32(2))
+    if spec.cwd != "":
+        cwd_c = posix_cstr(spec.cwd)
+        _s_fa_chdir(fa, cwd_c)
+    rc: int = int(_s_spawn(pidp, path_c, fa, attr, argv_c, envp_c))
+    if rc == 0:
+        res.pid = mem.read_i32(pidp)
+    else:
+        res.err = rc
+        res.stage = "spawn"
+    _s_fa_destroy(fa)
+    _s_attr_destroy(attr)
+    posix_free(fa)
+    posix_free(attr)
+    posix_free(sigs)
+    posix_free(pidp)
+    posix_free(path_c)
+    posix_free(argv_c)
+    if own_env:
+        posix_free(envp_c)
+    posix_free(cwd_c)
+    for m in made:
+        posix_close(m)
+    return res
+
+def posix_spawn_fork(spec: PosixSpawn) -> PosixSpawned:
+    """The fork path of posix_spawn_process: fork, then the child does its setup with system
+    calls only and execs; a failure in the child comes back through a close-on-exec pipe and the
+    `stage` says which step failed. Everything that can be prepared is prepared before the fork (native
+    strings, argument arrays); the child only makes system calls. A failure in the child
+    (including exec: ENOENT, EACCES, ENOEXEC) is reported back through a close-on-exec pipe,
+    the child is reaped, and the result carries its errno. On success the caller owns the child
+    and must posix_waitpid it."""
+    res: PosixSpawned = PosixSpawned()
+    if posix_has_nul(spec.path) or posix_has_nul(spec.cwd):
+        res.err = EINVAL
+        res.stage = "prepare"
+        return res
+    for a in spec.argv:
+        if posix_has_nul(a):
+            res.err = EINVAL
+            res.stage = "prepare"
+            return res
+    for ev in spec.envp:
+        if posix_has_nul(ev):
+            res.err = EINVAL
+            res.stage = "prepare"
+            return res
+    made: list[int] = []
+    f_in: int = _high_fd(spec.stdin_fd, made)
+    f_out: int = _high_fd(spec.stdout_fd, made)
+    f_err: int = _high_fd(spec.stderr_fd, made)
+    ep: PosixPipe = posix_pipe2(O_CLOEXEC)
+    if ep.err != 0:
+        res.err = ep.err
+        res.stage = "pipe"
+        for m in made:
+            posix_close(m)
+        return res
+    path_c: int = posix_cstr(spec.path)
+    argv_c: int = posix_str_array(spec.argv)
+    envp_c: int = 0
+    if spec.use_env:
+        envp_c = posix_str_array(spec.envp)
+    cwd_c: int = 0
+    if spec.cwd != "":
+        cwd_c = posix_cstr(spec.cwd)
+    empty_mask: int = posix_alloc(128)
+    report: int = posix_alloc(8)
+    efd: int = ep.write_fd
+    new_pg: bool = spec.new_pgroup
+    new_sess: bool = spec.new_session
+    pds: int = spec.pdeathsig
+    use_env: bool = spec.use_env
+    pid: int = int(_c_fork())
+    if pid == 0:
+        # ---- child: system calls only
+        stage: int = 0
+        if new_sess:
+            if int(_c_setsid()) < 0:
+                stage = 1
+        if stage == 0 and new_pg:
+            if int(_c_setpgid(i32(0), i32(0))) != 0:
+                stage = 2
+        if stage == 0:
+            if int(_c_sigprocmask(i32(SIG_SETMASK), empty_mask, 0)) != 0:
+                stage = 3
+            _c_signal(i32(SIGPIPE), 0)
+        if stage == 0 and f_in >= 0:
+            if int(_p_dup3(i32(f_in), i32(0), i32(0))) < 0:
+                stage = 4
+        if stage == 0 and f_out >= 0:
+            if int(_p_dup3(i32(f_out), i32(1), i32(0))) < 0:
+                stage = 4
+        if stage == 0 and f_err >= 0:
+            if int(_p_dup3(i32(f_err), i32(2), i32(0))) < 0:
+                stage = 4
+        if stage == 0 and cwd_c != 0:
+            if int(_p_chdir(cwd_c)) != 0:
+                stage = 5
+        if stage == 0 and pds != 0:
+            if int(_c_prctl(i32(PR_SET_PDEATHSIG), pds, 0, 0, 0)) != 0:
+                stage = 7
+        if stage == 0:
+            if use_env:
+                _c_execve(path_c, argv_c, envp_c)
+            else:
+                _c_execv(path_c, argv_c)
+            stage = 6
+        mem.write_i32(report, stage)
+        mem.write_i32(report + 4, mem.read_i32(_p_errno_location()))
+        _p_write(i32(efd), report, 8)
+        _c_exit_now(i32(127))
+    # ---- parent
+    fork_err: int = 0
+    if pid < 0:
+        fork_err = posix_errno()
+    posix_close(ep.write_fd)
+    got: int = 0
+    if pid > 0:
+        buf: list[int] = []
+        while got < 8:
+            r: int = posix_read(ep.read_fd, buf, 8 - got)
+            if r <= 0:
+                break
+            got += r
+        if got == 8:
+            res.stage = _stage_name(buf[0] | (buf[1] << 8) | (buf[2] << 16) | (buf[3] << 24))
+            res.err = buf[4] | (buf[5] << 8) | (buf[6] << 16) | (buf[7] << 24)
+            posix_waitpid(pid, 0)
+        else:
+            res.pid = pid
+    else:
+        res.err = fork_err
+        res.stage = "fork"
+    posix_close(ep.read_fd)
+    posix_free(path_c)
+    posix_free(argv_c)
+    posix_free(envp_c)
+    posix_free(cwd_c)
+    posix_free(empty_mask)
+    posix_free(report)
+    for m in made:
+        posix_close(m)
+    return res
+
+# ------------------------------------------------------------------ process tree
+
+class PosixProcInfo:
+    """What /proc/<pid>/stat says about one process: parent, group, session, state letter
+    (R S D Z T ...) and the command name. ok is False when the process is gone."""
+    ok: bool
+    pid: int
+    ppid: int
+    pgrp: int
+    session: int
+    state: str
+    comm: str
+
+    def __init__(self) -> None:
+        self.ok = False
+        self.pid = 0
+        self.ppid = 0
+        self.pgrp = 0
+        self.session = 0
+        self.state = ""
+        self.comm = ""
+
+def posix_is_digits(s: str) -> bool:
+    """True for a non-empty string of ASCII digits (a pid directory name in /proc)."""
+    if len(s) == 0:
+        return False
+    for ch in s:
+        o: int = ord(ch)
+        if o < 48 or o > 57:
+            return False
+    return True
+
+def posix_parse_proc_stat(text: str) -> PosixProcInfo:
+    """Parse one line of /proc/<pid>/stat: `pid (comm) state ppid pgrp session ...`. The
+    command name may hold spaces and parentheses, so the fields start after the LAST ')'."""
+    info: PosixProcInfo = PosixProcInfo()
+    open_at: int = text.find("(")
+    close_at: int = text.rfind(")")
+    if open_at < 0 or close_at < open_at:
+        return info
+    pid_text: str = text[:open_at].strip()
+    rest: list[str] = text[close_at + 1:].strip().split(" ")
+    if len(rest) < 4 or not posix_is_digits(pid_text):
+        return info
+    for part in rest[1:4]:
+        if not posix_is_digits(part):
+            return info
+    info.pid = int(pid_text)
+    info.comm = text[open_at + 1:close_at]
+    info.state = rest[0]
+    info.ppid = int(rest[1])
+    info.pgrp = int(rest[2])
+    info.session = int(rest[3])
+    info.ok = True
+    return info
+
+def posix_proc_info(pid: int) -> PosixProcInfo:
+    fd: int = posix_open("/proc/" + str(pid) + "/stat", O_RDONLY | O_CLOEXEC, 0)
+    if fd < 0:
+        return PosixProcInfo()
+    raw: PosixBytes = posix_read_all(fd, 65536)
+    posix_close(fd)
+    if raw.err != 0:
+        return PosixProcInfo()
+    return posix_parse_proc_stat(posix_utf8_text(raw.data))
+
+def posix_proc_pids() -> list[int]:
+    """The process ids visible in /proc."""
+    out: list[int] = []
+    d: PosixDir = posix_read_dir("/proc", False)
+    for nm in d.names:
+        if posix_is_digits(nm):
+            out.append(int(nm))
+    return out
+
+def posix_proc_descendants(root: int) -> list[int]:
+    """Every descendant of `root` (children, their children...), found by one scan of /proc,
+    nearest first. `root` itself is not included. A descendant whose parent already died has
+    been re-parented and is not found: see posix_kill_tree."""
+    pids: list[int] = posix_proc_pids()
+    parents: list[int] = []
+    for p in pids:
+        info: PosixProcInfo = posix_proc_info(p)
+        if info.ok:
+            parents.append(info.ppid)
+        else:
+            parents.append(-1)
+    out: list[int] = []
+    frontier: list[int] = [root]
+    while len(frontier) > 0:
+        nxt: list[int] = []
+        for f in frontier:
+            k: int = 0
+            while k < len(pids):
+                if parents[k] == f and pids[k] != root and pids[k] not in out:
+                    out.append(pids[k])
+                    nxt.append(pids[k])
+                k += 1
+        frontier = nxt
+    return out
+
+def posix_proc_children(pid: int) -> list[int]:
+    """Direct children of pid."""
+    out: list[int] = []
+    for p in posix_proc_pids():
+        info: PosixProcInfo = posix_proc_info(p)
+        if info.ok and info.ppid == pid:
+            out.append(p)
+    return out
+
+def posix_kill_tree(root: int, sig: int) -> int:
+    """Send `sig` to `root` and every descendant, without letting one escape: each level is
+    stopped (SIGSTOP) before the next is looked up, so nothing can fork away or be re-parented
+    meanwhile; then the signal goes to all, and stopped processes are continued so that a
+    catchable signal such as SIGTERM is delivered. Returns the number of processes signalled
+    (root included) or -errno when `root` does not exist."""
+    if sig == SIGSTOP or sig == SIGCONT:
+        return -EINVAL
+    if posix_kill(root, 0) == -ESRCH:
+        return -ESRCH
+    stopped: list[int] = []
+    posix_kill(root, SIGSTOP)
+    stopped.append(root)
+    growing: bool = True
+    while growing:
+        growing = False
+        for d in posix_proc_descendants(root):
+            if d not in stopped:
+                posix_kill(d, SIGSTOP)
+                stopped.append(d)
+                growing = True
+    n: int = 0
+    for p in stopped:
+        if posix_kill(p, sig) == 0:
+            n += 1
+    if sig != SIGKILL:
+        for p2 in stopped:
+            posix_kill(p2, SIGCONT)
+    return n
