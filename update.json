@@ -1,0 +1,10 @@
+{
+  "name": "tigr-posix",
+  "description": "Thin, safe Linux bindings through libc FFI for Tigr: errno messages, file descriptors, stat, directories, pipes, fork/exec and posix_spawn, waitpid, signals, ioctl, mount, umask, ids.",
+  "latest": "",
+  "versions": {},
+  "imports": [
+    "posix"
+  ],
+  "verified_targets": []
+}
