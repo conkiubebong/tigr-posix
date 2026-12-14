@@ -1,4 +1,4 @@
-# posix.tg - thin, safe Linux bindings through libc for Tigr programs.
+# posix/__init__.tg - thin, safe Linux bindings through libc for Tigr programs.
 #
 #   from posix import posix_open, posix_read, posix_close, posix_error_text
 #   from posix_const import O_RDONLY
@@ -24,11 +24,11 @@
 # Written in the subset the Linux back end of DaoMai 0.2.4 compiles: no tuples, no float, no
 # module `global` write, no virtual calls, no `bytearray(n)` or `resize`, no `list[u8]` or
 # `str` argument of an extern (everything crosses as an int address from libc `calloc`, because
-# `mem.alloc` crashes). See the README ("Compiler gaps") for the reductions.
+# `mem.alloc` crashes). See posix/docs/architecture.md ("Compiler gaps").
 #
 # Origin: the names, constants and struct layouts follow Rust `libc` / `nix` (MIT or Apache-2.0)
 # and Go `golang.org/x/sys/unix` (BSD-3-Clause); the layouts were checked against the system
-# headers with a C compiler (tools/gen_const.c, tests/layout_check.c). See LICENSE-UPSTREAM.
+# headers with a C compiler (tools/gen_const.c, tests/layout_check.c). See posix/LICENSE-UPSTREAM.
 
 import mem
 from posix_const import *

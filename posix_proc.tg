@@ -3,13 +3,13 @@
 # signal masks, ignoring and defaulting signals, and signalfd (the way a Tigr program receives
 # signals: it has no handler functions, so it blocks the signal and reads it from a descriptor).
 #
-# Same conventions as posix.tg: a number >= 0 is the result, -errno a failure; classes with an
+# Same conventions as posix/__init__.tg: a number >= 0 is the result, -errno a failure; classes with an
 # `err` field where one number is not enough. Linux x86-64, glibc.
 #
 # Origin: the shape of `spawn` follows Go's syscall.forkExec (fork, the child does its setup with
 # system calls only, an O_CLOEXEC pipe carries the child's errno back to the parent) and Rust's
 # std::sys::process::unix (signal mask and SIGPIPE reset, O_CLOEXEC pipe); wait status
-# decoding is the libc W* macros. See LICENSE-UPSTREAM.
+# decoding is the libc W* macros. See posix/LICENSE-UPSTREAM.
 
 import mem
 from posix_const import *
@@ -225,7 +225,7 @@ def posix_unshare(flags: int) -> int:
 def posix_exit(code: int) -> None:
     """exit(3): end the process with `code` (0..255) after libc flushes and runs its exit
     handlers. Needed on the Linux target of DaoMai 0.2.4, where `sys.exit(n)` and an uncaught
-    error both leave the process status 0 (see the README, Compiler gaps)."""
+    error both leave the process status 0 (see posix/docs/architecture.md)."""
     _p_exit(i32(code))
 
 def posix_exit_now(code: int) -> None:

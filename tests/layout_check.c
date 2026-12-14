@@ -1,4 +1,4 @@
-/* tests/layout_check.c - compile-time check of every structure offset and size that posix.tg and
+/* tests/layout_check.c - compile-time check of every structure offset and size that posix/__init__.tg and
    posix_proc.tg hard-code, against the system headers (x86-64 glibc). Build in WSL / on Linux:
    gcc -fsyntax-only tests/layout_check.c   (any error means a layout in the Tigr source is wrong) */
 #define _GNU_SOURCE
