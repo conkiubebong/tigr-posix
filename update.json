@@ -1,6 +1,10 @@
 {
   "name": "tigr_posix",
   "description": "Thin, safe Linux bindings through libc FFI for Tigr: errno messages, file descriptors, stat, directories, pipes, fork/exec and posix_spawn, waitpid, signals, ioctl, mount, umask, ids.",
+  "summary": "Thin safe Linux bindings over libc FFI: errno, file descriptors, stat, directories, pipes, poll, posix_spawn/fork-exec, waitpid, signals, ioctl, mount, ids.",
+  "domain": "system-os",
+  "use_when": "Use it for low-level Linux syscalls from Tigr; use tigr_win32 on Windows or tigr_process for high-level program launching.",
+  "keywords": ["posix", "linux", "libc", "syscall", "fd", "fork", "signal", "pipe", "mount", "ioctl"],
   "latest": "v0.1.0",
   "versions": {
     "v0.2.0": {
