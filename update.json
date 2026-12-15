@@ -1,11 +1,17 @@
 {
   "name": "tigr_posix",
   "description": "Thin, safe Linux bindings through libc FFI for Tigr: errno messages, file descriptors, stat, directories, pipes, fork/exec and posix_spawn, waitpid, signals, ioctl, mount, umask, ids.",
-  "latest": "v0.2.0",
+  "latest": "v0.1.0",
   "versions": {
     "v0.2.0": {
       "url": "https://github.com/conkiubebong/tigr_posix/releases/download/v0.2.0/tigr_posix-v0.2.0.zip",
       "sha256": "32ceccb4998b138de886cc695af6bdfa434e9819194a92d903741fcf42087c18",
+      "date": "2026-12-15",
+      "dependencies": {}
+    },
+    "v0.1.0": {
+      "url": "https://github.com/conkiubebong/tigr_posix/releases/download/v0.1.0/tigr_posix-v0.1.0.zip",
+      "sha256": "8c75afa9024d2a3d08a80ae14d1760992f78c96032fc58134b7cd97dd8efa34a",
       "date": "2026-12-15",
       "dependencies": {}
     }
