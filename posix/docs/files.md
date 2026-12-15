@@ -30,7 +30,7 @@ from posix_const import O_RDWR, O_CREAT, O_TRUNC, O_CLOEXEC, SEEK_SET
 
 
 def main() -> None:
-    path: str = "/tmp/tigr-posix-example.txt"
+    path: str = "/tmp/tigr_posix-example.txt"
     fd: int = posix_open(path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 420)    # mode 0644
     if fd < 0:
         print(posix_error_text(-fd))

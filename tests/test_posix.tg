@@ -1,4 +1,4 @@
-# tests/test_posix.tg - tigr-posix against the real kernel and libc, and against the answers of
+# tests/test_posix.tg - tigr_posix against the real kernel and libc, and against the answers of
 # coreutils (stat, ls, id, uname, hostname, printenv, touch) for the same facts.
 # Linux x86-64 only:
 #   daomai build tests/test_posix.tg --target=linux-x64 --path . --path tests -o test_posix

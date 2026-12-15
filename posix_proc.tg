@@ -523,7 +523,7 @@ def posix_signalfd_read(fd: int) -> PosixSigInfo:
 class PosixSpawn:
     """How to start a program (the Tigr counterpart of Go's os.ProcAttr and SysProcAttr).
 
-    path        the file to execute (no PATH search here; tigr-process searches)
+    path        the file to execute (no PATH search here; tigr_process searches)
     argv        the argument vector including argv[0]
     envp        the environment as "NAME=value"; used only when use_env is True, otherwise the
                 child inherits the caller's current environment
