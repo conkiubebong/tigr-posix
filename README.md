@@ -1,17 +1,17 @@
-# tigr-posix
+# tigr_posix
 
 Thin, safe Linux bindings for Tigr over libc: file descriptors, `stat`, directories, pipes, `poll`, starting programs (`posix_spawn` or `fork` + `execve`), `waitpid`, signals, `ioctl`, `mount`, ids, environment, clocks and `errno` messages. Linux x86-64 with glibc 2.29 or newer only.
 
 ## Install
 
 ```
-daomai install tigr-posix
+daomai install tigr_posix
 ```
 
 `update.json` does not list a published version yet. Until it does, build from a checkout with `--path`:
 
 ```
-daomai build app.tg --target=linux-x64 --path <tigr-posix folder> -o app
+daomai build app.tg --target=linux-x64 --path <tigr_posix folder> -o app
 ```
 
 ## Quick start

@@ -1,6 +1,6 @@
 # Processes
 
-Names on this page come from `posix_proc` unless noted. For a higher-level command API (PATH look-up, captured output, timeouts) see the module [tigr-process](https://github.com/conkiubebong/tigr-process).
+Names on this page come from `posix_proc` unless noted. For a higher-level command API (PATH look-up, captured output, timeouts) see the module [tigr_process](https://github.com/conkiubebong/tigr_process).
 
 ## Start a program
 

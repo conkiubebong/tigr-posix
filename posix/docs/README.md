@@ -1,4 +1,4 @@
-# tigr-posix documentation
+# tigr_posix documentation
 
 - [Conventions](conventions.md): results and errors, bytes and text, native memory, constants.
 - [Files, directories and pipes](files.md): descriptors, `stat`, paths, `poll`.

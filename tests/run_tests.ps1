@@ -1,10 +1,10 @@
-# Runs every test of tigr-posix from a clean checkout (Windows host with WSL, or on Linux with -Native):
+# Runs every test of tigr_posix from a clean checkout (Windows host with WSL, or on Linux with -Native):
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_tests.ps1 [-Daomai PATH] [-Distro Debian]
 # 1. tests/layout_check.c   every structure offset and size the Tigr source hard-codes, against the system
 #                           headers (gcc -fsyntax-only, in WSL)
 # 2. tests/test_posix.tg    the library against the real kernel and libc and against coreutils, built with
 #                           --target=linux-x64 and run in WSL (the exit status is checked: "posix: passed=N failed=0")
-# tigr-posix is Linux only: there is nothing to run on a Windows target.
+# tigr_posix is Linux only: there is nothing to run on a Windows target.
 param([string]$Daomai = $(if ($env:DAOMAI) { $env:DAOMAI } else { 'daomai' }), [string]$Distro = 'Debian')
 $ErrorActionPreference = 'Continue'
 $root = Split-Path -Parent $PSScriptRoot

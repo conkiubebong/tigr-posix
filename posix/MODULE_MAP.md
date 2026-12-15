@@ -1,6 +1,6 @@
-# tigr-posix module map
+# tigr_posix module map
 
-Distribution `tigr-posix`. Imports: `posix`, `posix_proc`, `posix_const`. Dependencies: none (the compiler's built-in `mem` only; libc and libdl
+Distribution `tigr_posix`. Imports: `posix`, `posix_proc`, `posix_const`. Dependencies: none (the compiler's built-in `mem` only; libc and libdl
 through the FFI). Verified target: linux-x64 (glibc 2.29 or newer). Not usable on Windows.
 
 | Capability | Public API | Source |
